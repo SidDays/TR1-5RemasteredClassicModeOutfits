@@ -49,6 +49,42 @@ std::array<std::uint8_t, 256> BuildPaletteRemapLut(
     return lut;
 }
 
+std::array<std::uint8_t, 256> BuildPalette16RemapLut(
+    const std::vector<std::uint8_t>& donorPreTex,
+    const std::vector<std::uint8_t>& targetPreTex) {
+    std::array<std::uint8_t, 256> lut{};
+    for (std::size_t i = 0; i < 256; ++i) {
+        lut[i] = static_cast<std::uint8_t>(i);
+    }
+    // preTextilesBlock = 768-byte 8-bit palette + 1024-byte 16-bit palette (256 x RGBA)
+    if (donorPreTex.size() < 768 + 1024 || targetPreTex.size() < 768 + 1024) {
+        return lut;
+    }
+    const std::uint8_t* dp = donorPreTex.data() + 768;
+    const std::uint8_t* tp = targetPreTex.data() + 768;
+    lut[0] = 0;
+    for (std::size_t i = 1; i < 256; ++i) {
+        const int dr = dp[i * 4 + 0];
+        const int dg = dp[i * 4 + 1];
+        const int db = dp[i * 4 + 2];
+        int bestDist = 0x7FFFFFFF;
+        std::uint8_t bestIdx = 1;
+        for (std::size_t j = 1; j < 256; ++j) {
+            const int tr = tp[j * 4 + 0];
+            const int tg = tp[j * 4 + 1];
+            const int tb = tp[j * 4 + 2];
+            const int dist = (dr - tr) * (dr - tr) + (dg - tg) * (dg - tg) + (db - tb) * (db - tb);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestIdx = static_cast<std::uint8_t>(j);
+                if (dist == 0) break;
+            }
+        }
+        lut[i] = bestIdx;
+    }
+    return lut;
+}
+
 // Shelf-based 256x256 texture atlas packer that copies only the UV sub-rectangles
 // referenced by donor outfit meshes into minimal fresh textile pages.
 class AtlasPacker {
@@ -270,7 +306,8 @@ private:
 bool RemapMeshWithAtlas(
     std::vector<std::uint8_t>& meshBytes,
     GameVersion ver,
-    const std::array<std::uint8_t, 256>& palLut,
+    const std::array<std::uint8_t, 256>& pal8Lut,
+    const std::array<std::uint8_t, 256>& pal16Lut,
     bool remapTr1Palette,
     const LevelFile& donor,
     std::uint32_t donorTag,
@@ -314,7 +351,7 @@ bool RemapMeshWithAtlas(
         auto it = donorObjTexMap.find(oldIdx);
         if (it == donorObjTexMap.end()) {
             ObjectTexture packedOt{};
-            if (!packer.PackObjectTexture(donor, donor.objectTextures[oldIdx], palLut, remapTr1Palette, donorTag, packedOt)) {
+            if (!packer.PackObjectTexture(donor, donor.objectTextures[oldIdx], pal8Lut, remapTr1Palette, donorTag, packedOt)) {
                 return false;
             }
             const auto newIdx = static_cast<std::uint16_t>(baseObjTexCount + newObjTexOrdered.size());
@@ -354,33 +391,35 @@ bool RemapMeshWithAtlas(
         off += 8;
     }
 
-    // ColouredQuads
+    // ColouredQuads: remap 8-bit palette index (low byte) and TR2/TR3 16-bit palette index (high byte)
     std::int16_t numColQuads = 0;
     if (!readI16(numColQuads) || numColQuads < 0) return false;
     for (int i = 0; i < numColQuads; ++i) {
         if (off + 10 > total) return false;
-        if (remapTr1Palette) {
-            std::uint16_t col = 0;
-            std::memcpy(&col, meshBytes.data() + off + 8, 2);
-            const std::uint8_t pal8 = palLut[col & 0xFFu];
-            col = static_cast<std::uint16_t>((col & 0xFF00u) | pal8);
-            std::memcpy(meshBytes.data() + off + 8, &col, 2);
-        }
+        std::uint16_t col = 0;
+        std::memcpy(&col, meshBytes.data() + off + 8, 2);
+        const std::uint8_t p8 = pal8Lut[col & 0xFFu];
+        const std::uint8_t p16 = (ver == GameVersion::TR2 || ver == GameVersion::TR3)
+                                     ? pal16Lut[(col >> 8) & 0xFFu]
+                                     : static_cast<std::uint8_t>((col >> 8) & 0xFFu);
+        col = static_cast<std::uint16_t>((static_cast<std::uint16_t>(p16) << 8) | p8);
+        std::memcpy(meshBytes.data() + off + 8, &col, 2);
         off += 10;
     }
 
-    // ColouredTriangles
+    // ColouredTriangles: remap 8-bit palette index (low byte) and TR2/TR3 16-bit palette index (high byte)
     std::int16_t numColTris = 0;
     if (!readI16(numColTris) || numColTris < 0) return false;
     for (int i = 0; i < numColTris; ++i) {
         if (off + 8 > total) return false;
-        if (remapTr1Palette) {
-            std::uint16_t col = 0;
-            std::memcpy(&col, meshBytes.data() + off + 6, 2);
-            const std::uint8_t pal8 = palLut[col & 0xFFu];
-            col = static_cast<std::uint16_t>((col & 0xFF00u) | pal8);
-            std::memcpy(meshBytes.data() + off + 6, &col, 2);
-        }
+        std::uint16_t col = 0;
+        std::memcpy(&col, meshBytes.data() + off + 6, 2);
+        const std::uint8_t p8 = pal8Lut[col & 0xFFu];
+        const std::uint8_t p16 = (ver == GameVersion::TR2 || ver == GameVersion::TR3)
+                                     ? pal16Lut[(col >> 8) & 0xFFu]
+                                     : static_cast<std::uint8_t>((col >> 8) & 0xFFu);
+        col = static_cast<std::uint16_t>((static_cast<std::uint16_t>(p16) << 8) | p8);
+        std::memcpy(meshBytes.data() + off + 6, &col, 2);
         off += 8;
     }
 
@@ -449,8 +488,16 @@ bool PreloadOutfitsIntoLevel(
             continue;
         }
         const LevelFile& donor = *donorPtr;
-        const auto palLut = remapTr1Pal ? BuildPaletteRemapLut(donor.tr1Palette, target.tr1Palette)
-                                        : std::array<std::uint8_t, 256>{};
+        std::vector<std::uint8_t> donorPal8, targetPal8;
+        if (remapTr1Pal) {
+            donorPal8 = donor.tr1Palette;
+            targetPal8 = target.tr1Palette;
+        } else if (donor.preTextilesBlock.size() >= 768 && target.preTextilesBlock.size() >= 768) {
+            donorPal8.assign(donor.preTextilesBlock.begin(), donor.preTextilesBlock.begin() + 768);
+            targetPal8.assign(target.preTextilesBlock.begin(), target.preTextilesBlock.begin() + 768);
+        }
+        const auto pal8Lut = BuildPaletteRemapLut(donorPal8, targetPal8);
+        const auto pal16Lut = BuildPalette16RemapLut(donor.preTextilesBlock, target.preTextilesBlock);
         std::unordered_map<std::uint16_t, std::uint16_t> donorObjTexMap;
 
         PreloadedOutfit entry;
@@ -505,7 +552,7 @@ bool PreloadOutfitsIntoLevel(
                     donorMeshRaw + donorByteOff + meshByteSize);
 
                 if (!RemapMeshWithAtlas(
-                        meshBuf, target.version, palLut, remapTr1Pal,
+                        meshBuf, target.version, pal8Lut, pal16Lut, remapTr1Pal,
                         donor, donorTag, packer, donorObjTexMap, newObjTexOrdered,
                         static_cast<std::uint32_t>(target.objectTextures.size()))) {
                     donorOk = false;

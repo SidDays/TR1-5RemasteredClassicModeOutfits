@@ -411,14 +411,12 @@ bool TryLiveSwapOutfit(const std::string& outfitIdOrTrm) {
     const auto& defaultOutfit = g_manifest.outfits.at("default");
     const std::size_t totalMeshes = g_bindings.origMeshesSnapshot.size();
 
-    // 1. In-place swap of meshes[] at the initial moveable slots so objects[] + weapon swaps + braid
-    //    all automatically reference the new outfit's meshes without needing objects[] offsets!
+    // 1. In-place swap of meshes[] at the exact startingMesh slots served to the engine
+    //    (origMov.startingMesh), so ALL weapon slots & braid update even if initialOutfit lacked some slots!
     std::uint32_t meshesUpdated = 0;
     for (const auto& origMov : g_manifest.originalLaraMoveables) {
         const std::uint32_t objId = origMov.objectId;
-        const auto initIt = initialOutfit.slotStartingMesh.find(objId);
-        if (initIt == initialOutfit.slotStartingMesh.end()) continue;
-        const std::uint16_t dstStart = initIt->second;
+        const std::uint16_t dstStart = origMov.startingMesh;
 
         std::uint16_t srcStart = dstStart;
         if (auto newIt = newOutfit.slotStartingMesh.find(objId); newIt != newOutfit.slotStartingMesh.end()) {
