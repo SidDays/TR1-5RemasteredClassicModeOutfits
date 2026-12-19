@@ -77,7 +77,10 @@ bool ResolveOutfitDonor(
     const std::string& outfitIdOrTrm,
     OutfitResolution& outResolution) {
     outResolution = OutfitResolution{};
-    const std::string id = NormalizeOutfitId(outfitIdOrTrm);
+    std::string id = NormalizeOutfitId(outfitIdOrTrm);
+    if (targetGame == GameVersion::TR3 && id == "tr2_classic") {
+        id = "tr3_classic";
+    }
     if (id.empty()) {
         return false;
     }

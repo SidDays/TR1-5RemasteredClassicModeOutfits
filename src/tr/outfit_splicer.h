@@ -25,7 +25,8 @@ struct PreloadedOutfit {
 struct PreloadManifest {
     GameVersion version = GameVersion::Unknown;
     std::vector<std::uint32_t> meshPointers;          // Final meshPointers table served to engine
-    std::vector<Moveable> originalLaraMoveables;       // Moveables as served to engine (for runtime struct matching)
+    std::vector<Moveable> originalLaraMoveables;       // Lara moveables as served to engine
+    std::vector<Moveable> sampleMoveables;             // First ~16 moveables in level (anchors for objects[] scan)
     std::unordered_map<std::string, PreloadedOutfit> outfits; // Includes "default" + every preloaded outfit
 };
 

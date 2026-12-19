@@ -10,8 +10,9 @@ namespace cmo::tr {
 
 namespace {
 
-constexpr std::uint32_t kMaxTextilesSafe = 64;
-constexpr std::uint32_t kMaxObjectTexturesSafe = 16384;
+constexpr std::uint32_t kMaxTextilesSafe = 30;
+constexpr std::uint32_t kMaxObjectTexturesSafe = 4000;
+constexpr std::uint32_t kMaxMeshPointersSafe = 1500;
 
 std::array<std::uint8_t, 256> BuildPaletteRemapLut(
     const std::vector<std::uint8_t>& donorPal,
@@ -96,6 +97,10 @@ public:
 
         const int w = maxX - minX + 1;
         const int h = maxY - minY + 1;
+        // Add 1-pixel edge-clamped padding when possible to eliminate UV bleed on linear filtering.
+        const int pad = (w <= 254 && h <= 254) ? 1 : 0;
+        const int allocW = w + pad * 2;
+        const int allocH = h + pad * 2;
 
         // Deduplicate identical (donorTag, srcTile, minX, minY, w, h) regions.
         const std::uint64_t key =
@@ -111,10 +116,12 @@ public:
         if (it != rectCache_.end()) {
             placed = it->second;
         } else {
-            if (!AllocateRect(w, h, placed)) {
+            if (!AllocateRect(allocW, allocH, placed)) {
                 return false;
             }
-            CopyPixels(donor, srcTile, minX, minY, w, h, placed, tr1PalLut, remapTr1Pal);
+            CopyPixelsWithPad(donor, srcTile, minX, minY, w, h, pad, placed, tr1PalLut, remapTr1Pal);
+            placed.dstX = static_cast<std::uint8_t>(placed.dstX + pad);
+            placed.dstY = static_cast<std::uint8_t>(placed.dstY + pad);
             rectCache_[key] = placed;
         }
 
@@ -202,25 +209,30 @@ private:
         return true;
     }
 
-    void CopyPixels(
+    void CopyPixelsWithPad(
         const LevelFile& donor,
         std::uint16_t srcTile,
         int minX,
         int minY,
         int w,
         int h,
+        int pad,
         const PackedRect& placed,
         const std::array<std::uint8_t, 256>& tr1PalLut,
         bool remapTr1Pal) {
         const std::size_t localPage = placed.dstTile - baseTileIndex_;
         auto& dst8 = pages8_[localPage];
         const std::size_t srcBase8 = static_cast<std::size_t>(srcTile) * 65536;
+        const int totalW = w + pad * 2;
+        const int totalH = h + pad * 2;
 
-        for (int row = 0; row < h; ++row) {
-            const int sy = minY + row;
+        for (int row = 0; row < totalH; ++row) {
+            const int clampedRow = (std::max)(0, (std::min)(h - 1, row - pad));
+            const int sy = minY + clampedRow;
             const int dy = placed.dstY + row;
-            for (int col = 0; col < w; ++col) {
-                const int sx = minX + col;
+            for (int col = 0; col < totalW; ++col) {
+                const int clampedCol = (std::max)(0, (std::min)(w - 1, col - pad));
+                const int sx = minX + clampedCol;
                 const int dx = placed.dstX + col;
                 const std::uint8_t px = donor.textiles8[srcBase8 + static_cast<std::size_t>(sy) * 256 + sx];
                 dst8[static_cast<std::size_t>(dy) * 256 + dx] = remapTr1Pal ? tr1PalLut[px] : px;
@@ -230,12 +242,19 @@ private:
         if (ver_ == GameVersion::TR2 || ver_ == GameVersion::TR3) {
             auto& dst16 = pages16_[localPage];
             const std::size_t srcBase16 = static_cast<std::size_t>(srcTile) * 131072;
-            for (int row = 0; row < h; ++row) {
-                const int sy = minY + row;
+            for (int row = 0; row < totalH; ++row) {
+                const int clampedRow = (std::max)(0, (std::min)(h - 1, row - pad));
+                const int sy = minY + clampedRow;
                 const int dy = placed.dstY + row;
-                const std::size_t srcRowOff = srcBase16 + (static_cast<std::size_t>(sy) * 256 + minX) * 2;
-                const std::size_t dstRowOff = (static_cast<std::size_t>(dy) * 256 + placed.dstX) * 2;
-                std::memcpy(dst16.data() + dstRowOff, donor.textiles16.data() + srcRowOff, static_cast<std::size_t>(w) * 2);
+                for (int col = 0; col < totalW; ++col) {
+                    const int clampedCol = (std::max)(0, (std::min)(w - 1, col - pad));
+                    const int sx = minX + clampedCol;
+                    const int dx = placed.dstX + col;
+                    const std::size_t srcOff = srcBase16 + (static_cast<std::size_t>(sy) * 256 + sx) * 2;
+                    const std::size_t dstOff = (static_cast<std::size_t>(dy) * 256 + dx) * 2;
+                    dst16[dstOff + 0] = donor.textiles16[srcOff + 0];
+                    dst16[dstOff + 1] = donor.textiles16[srcOff + 1];
+                }
             }
         }
     }
@@ -377,7 +396,9 @@ std::vector<std::uint32_t> GetLaraMoveableIds(GameVersion ver) {
         case GameVersion::TR2:
             return {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12};
         case GameVersion::TR3:
-            return {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 315};
+            // In TR3, LARA_SKIN (315) holds Lara's visible body; LARA (0) is the dummy skeleton.
+            // Prioritize LARA_SKIN + braid + main weapon slots to stay well under TR3's 4096 ObjectTexture cap.
+            return {315, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10};
         default:
             return {};
     }
@@ -452,6 +473,10 @@ bool PreloadOutfitsIntoLevel(
             }
             if (donorMov->numMeshes == 0 || donorMov->numMeshes != targetMov->numMeshes) {
                 continue;
+            }
+            if (target.meshPointers.size() + appendedMeshPtrs.size() + donorMov->numMeshes > kMaxMeshPointersSafe) {
+                donorOk = false;
+                break;
             }
 
             const auto newStartMeshIdx = static_cast<std::uint16_t>(target.meshPointers.size() + appendedMeshPtrs.size());
@@ -546,6 +571,11 @@ bool PreloadOutfitsIntoLevel(
     for (std::uint32_t objId : slotIds) {
         if (const Moveable* m = FindMoveable(target, objId); m != nullptr) {
             outManifest.originalLaraMoveables.push_back(*m);
+        }
+    }
+    for (const auto& m : target.moveables) {
+        if (m.numMeshes > 0 && outManifest.sampleMoveables.size() < 16) {
+            outManifest.sampleMoveables.push_back(m);
         }
     }
 
