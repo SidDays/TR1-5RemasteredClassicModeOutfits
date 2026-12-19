@@ -21,6 +21,10 @@ bool InstallFileHooks(const std::wstring& gameDir);
 // Registers a callback for in-memory level buffer interception (used in Phase 4+).
 void SetLevelInterceptCallback(LevelInterceptCallback cb);
 
+// Registers a callback invoked immediately whenever tomb123.exe opens an OUTFIT_*.TRM file.
+using OutfitObservedCallback = std::function<void(const std::string& outfitTrmName)>;
+void SetOutfitObservedCallback(OutfitObservedCallback cb);
+
 // Returns the last observed Remastered outfit TRM filename (e.g. "OUTFIT_TR2_SWIM.TRM"), if any.
 std::string GetLastObservedOutfitTrm();
 

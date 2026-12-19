@@ -27,4 +27,12 @@ bool ResolveOutfitDonor(
     const std::string& outfitIdOrTrm,
     OutfitResolution& outResolution);
 
+// Returns all available classic outfits (custom + built-in) for the specified game version,
+// used to pre-splice outfits into a level for instant live mid-level swapping.
+std::vector<OutfitResolution> GetAvailableOutfitsForGame(
+    const std::wstring& gameDir,
+    const std::wstring& customAssetsDir,
+    bool autoExtractFromGameFiles,
+    GameVersion targetGame);
+
 } // namespace cmo::tr

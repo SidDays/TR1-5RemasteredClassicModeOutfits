@@ -1,5 +1,6 @@
 #include "tr/outfit_splicer.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <unordered_map>
@@ -10,20 +11,7 @@ namespace cmo::tr {
 namespace {
 
 constexpr std::uint32_t kMaxTextilesSafe = 64;
-constexpr std::uint32_t kMaxObjectTexturesSafe = 8192;
-
-std::vector<std::uint32_t> GetLaraMoveableIds(GameVersion ver) {
-    switch (ver) {
-        case GameVersion::TR1:
-            return {0, 1, 2, 3, 4, 5};
-        case GameVersion::TR2:
-            return {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12};
-        case GameVersion::TR3:
-            return {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 315};
-        default:
-            return {};
-    }
-}
+constexpr std::uint32_t kMaxObjectTexturesSafe = 16384;
 
 std::array<std::uint8_t, 256> BuildPaletteRemapLut(
     const std::vector<std::uint8_t>& donorPal,
@@ -36,8 +24,7 @@ std::array<std::uint8_t, 256> BuildPaletteRemapLut(
         return lut;
     }
 
-    // Index 0 is always transparent in TR1 8-bit textiles.
-    lut[0] = 0;
+    lut[0] = 0; // Transparent index in TR1
     for (std::size_t i = 1; i < 256; ++i) {
         const int dr = donorPal[i * 3 + 0];
         const int dg = donorPal[i * 3 + 1];
@@ -61,17 +48,216 @@ std::array<std::uint8_t, 256> BuildPaletteRemapLut(
     return lut;
 }
 
-bool RemapMeshAndCollectRefs(
+// Shelf-based 256x256 texture atlas packer that copies only the UV sub-rectangles
+// referenced by donor outfit meshes into minimal fresh textile pages.
+class AtlasPacker {
+public:
+    AtlasPacker(GameVersion ver, std::uint32_t baseTileIndex)
+        : ver_(ver), baseTileIndex_(baseTileIndex) {}
+
+    struct PackedRect {
+        std::uint16_t dstTile = 0;
+        std::uint8_t dstX = 0;
+        std::uint8_t dstY = 0;
+    };
+
+    bool PackObjectTexture(
+        const LevelFile& donor,
+        const ObjectTexture& donorOt,
+        const std::array<std::uint8_t, 256>& tr1PalLut,
+        bool remapTr1Pal,
+        std::uint32_t donorTag,
+        ObjectTexture& outOt) {
+        const std::uint16_t srcTile = donorOt.tileAndFlag & 0x7FFFu;
+        const std::uint16_t tileFlags = donorOt.tileAndFlag & 0x8000u;
+        if (srcTile >= donor.numTextiles) {
+            return false;
+        }
+
+        // Compute bounding box of active UV vertices.
+        int minX = 255, maxX = 0, minY = 255, maxY = 0;
+        bool active[4] = {false, false, false, false};
+        for (int v = 0; v < 4; ++v) {
+            const std::uint8_t xc = donorOt.vertices[v * 4 + 0];
+            const std::uint8_t xp = donorOt.vertices[v * 4 + 1];
+            const std::uint8_t yc = donorOt.vertices[v * 4 + 2];
+            const std::uint8_t yp = donorOt.vertices[v * 4 + 3];
+            if (v < 3 || (xc | xp | yc | yp) != 0) {
+                active[v] = true;
+                minX = (std::min)(minX, static_cast<int>(xp));
+                maxX = (std::max)(maxX, static_cast<int>(xp));
+                minY = (std::min)(minY, static_cast<int>(yp));
+                maxY = (std::max)(maxY, static_cast<int>(yp));
+            }
+        }
+        if (maxX < minX || maxY < minY) {
+            return false;
+        }
+
+        const int w = maxX - minX + 1;
+        const int h = maxY - minY + 1;
+
+        // Deduplicate identical (donorTag, srcTile, minX, minY, w, h) regions.
+        const std::uint64_t key =
+            (static_cast<std::uint64_t>(donorTag) << 48) |
+            (static_cast<std::uint64_t>(srcTile) << 32) |
+            (static_cast<std::uint64_t>(minX) << 24) |
+            (static_cast<std::uint64_t>(minY) << 16) |
+            (static_cast<std::uint64_t>(w - 1) << 8) |
+            static_cast<std::uint64_t>(h - 1);
+
+        PackedRect placed{};
+        auto it = rectCache_.find(key);
+        if (it != rectCache_.end()) {
+            placed = it->second;
+        } else {
+            if (!AllocateRect(w, h, placed)) {
+                return false;
+            }
+            CopyPixels(donor, srcTile, minX, minY, w, h, placed, tr1PalLut, remapTr1Pal);
+            rectCache_[key] = placed;
+        }
+
+        outOt = donorOt;
+        outOt.tileAndFlag = static_cast<std::uint16_t>(tileFlags | (placed.dstTile & 0x7FFFu));
+        for (int v = 0; v < 4; ++v) {
+            if (active[v]) {
+                outOt.vertices[v * 4 + 1] =
+                    static_cast<std::uint8_t>(static_cast<int>(donorOt.vertices[v * 4 + 1]) - minX + placed.dstX);
+                outOt.vertices[v * 4 + 3] =
+                    static_cast<std::uint8_t>(static_cast<int>(donorOt.vertices[v * 4 + 3]) - minY + placed.dstY);
+            }
+        }
+        return true;
+    }
+
+    std::uint32_t NumPages() const { return static_cast<std::uint32_t>(pages8_.size()); }
+
+    void CommitToLevel(LevelFile& target) const {
+        for (std::size_t i = 0; i < pages8_.size(); ++i) {
+            target.textiles8.insert(target.textiles8.end(), pages8_[i].begin(), pages8_[i].end());
+            if (ver_ == GameVersion::TR2 || ver_ == GameVersion::TR3) {
+                target.textiles16.insert(target.textiles16.end(), pages16_[i].begin(), pages16_[i].end());
+            }
+        }
+        target.numTextiles += static_cast<std::uint32_t>(pages8_.size());
+    }
+
+private:
+    struct Shelf {
+        int y = 0;
+        int height = 0;
+        int nextX = 0;
+    };
+
+    struct PageState {
+        std::vector<Shelf> shelves;
+        int nextY = 0;
+    };
+
+    bool AllocateRect(int w, int h, PackedRect& out) {
+        if (w <= 0 || h <= 0 || w > 256 || h > 256) {
+            return false;
+        }
+
+        // Try existing pages first (best-fit shelf).
+        for (std::size_t p = 0; p < pageStates_.size(); ++p) {
+            auto& ps = pageStates_[p];
+            for (auto& s : ps.shelves) {
+                if (h <= s.height && s.nextX + w <= 256) {
+                    out.dstTile = static_cast<std::uint16_t>(baseTileIndex_ + p);
+                    out.dstX = static_cast<std::uint8_t>(s.nextX);
+                    out.dstY = static_cast<std::uint8_t>(s.y);
+                    s.nextX += w;
+                    return true;
+                }
+            }
+            if (ps.nextY + h <= 256) {
+                Shelf s{ps.nextY, h, w};
+                ps.nextY += h;
+                ps.shelves.push_back(s);
+                out.dstTile = static_cast<std::uint16_t>(baseTileIndex_ + p);
+                out.dstX = 0;
+                out.dstY = static_cast<std::uint8_t>(s.y);
+                return true;
+            }
+        }
+
+        // Allocate a new 256x256 page.
+        if (baseTileIndex_ + pages8_.size() >= kMaxTextilesSafe) {
+            return false;
+        }
+        pages8_.emplace_back(std::size_t{65536}, std::uint8_t{0});
+        if (ver_ == GameVersion::TR2 || ver_ == GameVersion::TR3) {
+            pages16_.emplace_back(std::size_t{131072}, std::uint8_t{0});
+        }
+        PageState ps;
+        ps.shelves.push_back(Shelf{0, h, w});
+        ps.nextY = h;
+        pageStates_.push_back(std::move(ps));
+
+        out.dstTile = static_cast<std::uint16_t>(baseTileIndex_ + pages8_.size() - 1);
+        out.dstX = 0;
+        out.dstY = 0;
+        return true;
+    }
+
+    void CopyPixels(
+        const LevelFile& donor,
+        std::uint16_t srcTile,
+        int minX,
+        int minY,
+        int w,
+        int h,
+        const PackedRect& placed,
+        const std::array<std::uint8_t, 256>& tr1PalLut,
+        bool remapTr1Pal) {
+        const std::size_t localPage = placed.dstTile - baseTileIndex_;
+        auto& dst8 = pages8_[localPage];
+        const std::size_t srcBase8 = static_cast<std::size_t>(srcTile) * 65536;
+
+        for (int row = 0; row < h; ++row) {
+            const int sy = minY + row;
+            const int dy = placed.dstY + row;
+            for (int col = 0; col < w; ++col) {
+                const int sx = minX + col;
+                const int dx = placed.dstX + col;
+                const std::uint8_t px = donor.textiles8[srcBase8 + static_cast<std::size_t>(sy) * 256 + sx];
+                dst8[static_cast<std::size_t>(dy) * 256 + dx] = remapTr1Pal ? tr1PalLut[px] : px;
+            }
+        }
+
+        if (ver_ == GameVersion::TR2 || ver_ == GameVersion::TR3) {
+            auto& dst16 = pages16_[localPage];
+            const std::size_t srcBase16 = static_cast<std::size_t>(srcTile) * 131072;
+            for (int row = 0; row < h; ++row) {
+                const int sy = minY + row;
+                const int dy = placed.dstY + row;
+                const std::size_t srcRowOff = srcBase16 + (static_cast<std::size_t>(sy) * 256 + minX) * 2;
+                const std::size_t dstRowOff = (static_cast<std::size_t>(dy) * 256 + placed.dstX) * 2;
+                std::memcpy(dst16.data() + dstRowOff, donor.textiles16.data() + srcRowOff, static_cast<std::size_t>(w) * 2);
+            }
+        }
+    }
+
+    GameVersion ver_;
+    std::uint32_t baseTileIndex_;
+    std::vector<std::vector<std::uint8_t>> pages8_;
+    std::vector<std::vector<std::uint8_t>> pages16_;
+    std::vector<PageState> pageStates_;
+    std::unordered_map<std::uint64_t, PackedRect> rectCache_;
+};
+
+bool RemapMeshWithAtlas(
     std::vector<std::uint8_t>& meshBytes,
     GameVersion ver,
     const std::array<std::uint8_t, 256>& palLut,
     bool remapTr1Palette,
     const LevelFile& donor,
-    std::unordered_map<std::uint16_t, std::uint16_t>& tileMap,
-    std::unordered_map<std::uint16_t, std::uint16_t>& objTexMap,
-    std::vector<std::uint16_t>& newTilesOrdered,
+    std::uint32_t donorTag,
+    AtlasPacker& packer,
+    std::unordered_map<std::uint16_t, std::uint16_t>& donorObjTexMap,
     std::vector<ObjectTexture>& newObjTexOrdered,
-    std::uint32_t baseTileCount,
     std::uint32_t baseObjTexCount) {
     const std::size_t total = meshBytes.size();
     std::size_t off = 0;
@@ -83,17 +269,14 @@ bool RemapMeshAndCollectRefs(
         return true;
     };
 
-    // Center (6) + CollRadius (4)
     if (off + 10 > total) return false;
     off += 10;
 
-    // Vertices
     std::int16_t numVerts = 0;
     if (!readI16(numVerts) || numVerts < 0) return false;
     off += static_cast<std::size_t>(numVerts) * 6;
     if (off > total) return false;
 
-    // Normals / Lights
     std::int16_t numNormals = 0;
     if (!readI16(numNormals)) return false;
     off += (numNormals > 0) ? static_cast<std::size_t>(numNormals) * 6
@@ -109,29 +292,18 @@ bool RemapMeshAndCollectRefs(
             return false;
         }
 
-        auto it = objTexMap.find(oldIdx);
-        if (it == objTexMap.end()) {
-            ObjectTexture ot = donor.objectTextures[oldIdx];
-            const std::uint16_t oldTile = ot.tileAndFlag & 0x7FFFu;
-            const std::uint16_t tileFlags = ot.tileAndFlag & 0x8000u;
-            if (oldTile >= donor.numTextiles) {
+        auto it = donorObjTexMap.find(oldIdx);
+        if (it == donorObjTexMap.end()) {
+            ObjectTexture packedOt{};
+            if (!packer.PackObjectTexture(donor, donor.objectTextures[oldIdx], palLut, remapTr1Palette, donorTag, packedOt)) {
                 return false;
             }
-
-            auto tit = tileMap.find(oldTile);
-            std::uint16_t newTile = 0;
-            if (tit == tileMap.end()) {
-                newTile = static_cast<std::uint16_t>(baseTileCount + newTilesOrdered.size());
-                tileMap[oldTile] = newTile;
-                newTilesOrdered.push_back(oldTile);
-            } else {
-                newTile = tit->second;
-            }
-
-            ot.tileAndFlag = static_cast<std::uint16_t>(tileFlags | (newTile & 0x7FFFu));
             const auto newIdx = static_cast<std::uint16_t>(baseObjTexCount + newObjTexOrdered.size());
-            objTexMap[oldIdx] = newIdx;
-            newObjTexOrdered.push_back(ot);
+            if (baseObjTexCount + newObjTexOrdered.size() >= kMaxObjectTexturesSafe) {
+                return false;
+            }
+            donorObjTexMap[oldIdx] = newIdx;
+            newObjTexOrdered.push_back(packedOt);
             rawTexField = static_cast<std::uint16_t>(flags | newIdx);
         } else {
             rawTexField = static_cast<std::uint16_t>(flags | it->second);
@@ -139,7 +311,7 @@ bool RemapMeshAndCollectRefs(
         return true;
     };
 
-    // TexturedQuads: 4x uint16 verts + uint16 texture (10 bytes)
+    // TexturedQuads
     std::int16_t numTexQuads = 0;
     if (!readI16(numTexQuads) || numTexQuads < 0) return false;
     for (int i = 0; i < numTexQuads; ++i) {
@@ -151,7 +323,7 @@ bool RemapMeshAndCollectRefs(
         off += 10;
     }
 
-    // TexturedTriangles: 3x uint16 verts + uint16 texture (8 bytes)
+    // TexturedTriangles
     std::int16_t numTexTris = 0;
     if (!readI16(numTexTris) || numTexTris < 0) return false;
     for (int i = 0; i < numTexTris; ++i) {
@@ -163,7 +335,7 @@ bool RemapMeshAndCollectRefs(
         off += 8;
     }
 
-    // ColouredQuads: 4x uint16 verts + uint16 colour (10 bytes)
+    // ColouredQuads
     std::int16_t numColQuads = 0;
     if (!readI16(numColQuads) || numColQuads < 0) return false;
     for (int i = 0; i < numColQuads; ++i) {
@@ -178,7 +350,7 @@ bool RemapMeshAndCollectRefs(
         off += 10;
     }
 
-    // ColouredTriangles: 3x uint16 verts + uint16 colour (8 bytes)
+    // ColouredTriangles
     std::int16_t numColTris = 0;
     if (!readI16(numColTris) || numColTris < 0) return false;
     for (int i = 0; i < numColTris; ++i) {
@@ -198,159 +370,199 @@ bool RemapMeshAndCollectRefs(
 
 } // namespace
 
+std::vector<std::uint32_t> GetLaraMoveableIds(GameVersion ver) {
+    switch (ver) {
+        case GameVersion::TR1:
+            return {0, 1, 2, 3, 4, 5};
+        case GameVersion::TR2:
+            return {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12};
+        case GameVersion::TR3:
+            return {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 315};
+        default:
+            return {};
+    }
+}
+
+bool PreloadOutfitsIntoLevel(
+    const std::vector<std::pair<std::string, const LevelFile*>>& donors,
+    const std::string& activeOutfitId,
+    LevelFile& target,
+    PreloadManifest& outManifest,
+    SpliceStats& outStats,
+    std::string& outError) {
+    outManifest = PreloadManifest{};
+    outStats = SpliceStats{};
+
+    if (target.version == GameVersion::Unknown) {
+        outError = "Unknown target level version";
+        return false;
+    }
+
+    outManifest.version = target.version;
+    const auto slotIds = GetLaraMoveableIds(target.version);
+    const bool remapTr1Pal = (target.version == GameVersion::TR1);
+
+    // Record the level's original ("default") outfit slots first.
+    PreloadedOutfit defaultOutfit;
+    defaultOutfit.outfitId = "default";
+    for (std::uint32_t objId : slotIds) {
+        if (const Moveable* m = FindMoveable(target, objId); m != nullptr) {
+            defaultOutfit.slotStartingMesh[objId] = m->startingMesh;
+        }
+    }
+    outManifest.outfits["default"] = std::move(defaultOutfit);
+
+    AtlasPacker packer(target.version, target.numTextiles);
+    std::vector<ObjectTexture> newObjTexOrdered;
+    std::vector<std::uint16_t> appendedMeshWords;
+    std::vector<std::uint32_t> appendedMeshPtrs;
+
+    const std::size_t baseMeshWords = target.meshData.size();
+    if ((baseMeshWords & 1u) != 0) {
+        appendedMeshWords.push_back(0);
+    }
+
+    std::uint32_t donorTag = 1;
+    for (const auto& [outfitId, donorPtr] : donors) {
+        if (donorPtr == nullptr || donorPtr->version != target.version) {
+            continue;
+        }
+        const LevelFile& donor = *donorPtr;
+        const auto palLut = remapTr1Pal ? BuildPaletteRemapLut(donor.tr1Palette, target.tr1Palette)
+                                        : std::array<std::uint8_t, 256>{};
+        std::unordered_map<std::uint16_t, std::uint16_t> donorObjTexMap;
+
+        PreloadedOutfit entry;
+        entry.outfitId = outfitId;
+
+        const auto* donorMeshRaw = reinterpret_cast<const std::uint8_t*>(donor.meshData.data());
+        const std::size_t donorMeshTotalBytes = donor.meshData.size() * 2;
+        bool donorOk = true;
+
+        // Snapshot counts so a failed donor rolls back cleanly without aborting other outfits.
+        const std::size_t snapMeshWords = appendedMeshWords.size();
+        const std::size_t snapMeshPtrs = appendedMeshPtrs.size();
+        const std::size_t snapObjTex = newObjTexOrdered.size();
+
+        for (std::uint32_t objId : slotIds) {
+            const Moveable* donorMov = FindMoveable(donor, objId);
+            const Moveable* targetMov = FindMoveable(target, objId);
+            if (donorMov == nullptr || targetMov == nullptr) {
+                continue;
+            }
+            if (donorMov->numMeshes == 0 || donorMov->numMeshes != targetMov->numMeshes) {
+                continue;
+            }
+
+            const auto newStartMeshIdx = static_cast<std::uint16_t>(target.meshPointers.size() + appendedMeshPtrs.size());
+
+            for (std::uint16_t m = 0; m < donorMov->numMeshes; ++m) {
+                const std::uint32_t donorPtrIdx = donorMov->startingMesh + m;
+                if (donorPtrIdx >= donor.meshPointers.size()) {
+                    donorOk = false;
+                    break;
+                }
+                const std::uint32_t donorByteOff = donor.meshPointers[donorPtrIdx];
+                std::uint32_t meshByteSize = 0;
+                if (!GetMeshByteSize(donor, donorByteOff, meshByteSize) ||
+                    donorByteOff + meshByteSize > donorMeshTotalBytes) {
+                    donorOk = false;
+                    break;
+                }
+
+                std::vector<std::uint8_t> meshBuf(
+                    donorMeshRaw + donorByteOff,
+                    donorMeshRaw + donorByteOff + meshByteSize);
+
+                if (!RemapMeshWithAtlas(
+                        meshBuf, target.version, palLut, remapTr1Pal,
+                        donor, donorTag, packer, donorObjTexMap, newObjTexOrdered,
+                        static_cast<std::uint32_t>(target.objectTextures.size()))) {
+                    donorOk = false;
+                    break;
+                }
+
+                while ((meshBuf.size() & 3u) != 0) {
+                    meshBuf.push_back(0);
+                }
+
+                const auto newByteOff = static_cast<std::uint32_t>((baseMeshWords + appendedMeshWords.size()) * 2);
+                appendedMeshPtrs.push_back(newByteOff);
+
+                const std::size_t wordCount = meshBuf.size() / 2;
+                const std::size_t oldSize = appendedMeshWords.size();
+                appendedMeshWords.resize(oldSize + wordCount);
+                std::memcpy(appendedMeshWords.data() + oldSize, meshBuf.data(), meshBuf.size());
+                outStats.meshesCopied += 1;
+            }
+
+            if (!donorOk) {
+                break;
+            }
+            entry.slotStartingMesh[objId] = newStartMeshIdx;
+            outStats.moveablesReplaced += 1;
+        }
+
+        if (donorOk && !entry.slotStartingMesh.empty()) {
+            outManifest.outfits[outfitId] = std::move(entry);
+        } else {
+            appendedMeshWords.resize(snapMeshWords);
+            appendedMeshPtrs.resize(snapMeshPtrs);
+            newObjTexOrdered.resize(snapObjTex);
+        }
+
+        ++donorTag;
+    }
+
+    if (outManifest.outfits.size() <= 1) {
+        outError = "No donor outfits could be preloaded into target level";
+        return false;
+    }
+
+    // Commit atlas pages, objectTextures, meshData, meshPointers.
+    packer.CommitToLevel(target);
+    outStats.textilesAdded = packer.NumPages();
+    outStats.objectTexturesAdded = static_cast<std::uint32_t>(newObjTexOrdered.size());
+
+    target.objectTextures.insert(target.objectTextures.end(), newObjTexOrdered.begin(), newObjTexOrdered.end());
+    target.meshData.insert(target.meshData.end(), appendedMeshWords.begin(), appendedMeshWords.end());
+    target.meshPointers.insert(target.meshPointers.end(), appendedMeshPtrs.begin(), appendedMeshPtrs.end());
+
+    // Apply activeOutfitId if present in preloaded outfits.
+    if (!activeOutfitId.empty()) {
+        auto it = outManifest.outfits.find(activeOutfitId);
+        if (it != outManifest.outfits.end()) {
+            for (const auto& [objId, startMesh] : it->second.slotStartingMesh) {
+                if (Moveable* m = FindMoveable(target, objId); m != nullptr) {
+                    m->startingMesh = startMesh;
+                }
+            }
+        }
+    }
+
+    // Snapshot the final meshPointers and Lara moveables as served to the engine
+    // so the runtime live swapper can find objects[] and meshes[] version-independently.
+    outManifest.meshPointers = target.meshPointers;
+    for (std::uint32_t objId : slotIds) {
+        if (const Moveable* m = FindMoveable(target, objId); m != nullptr) {
+            outManifest.originalLaraMoveables.push_back(*m);
+        }
+    }
+
+    return true;
+}
+
 bool SpliceOutfitFromLevel(
     const LevelFile& donor,
     LevelFile& target,
     SpliceStats& outStats,
     std::string& outError) {
-    outStats = SpliceStats{};
-
-    if (donor.version == GameVersion::Unknown || target.version == GameVersion::Unknown) {
-        outError = "Unknown level version";
-        return false;
-    }
     if (donor.version != target.version) {
         outError = "Cross-game outfit splicing not enabled yet (falling back to default)";
         return false;
     }
-
-    const auto slotIds = GetLaraMoveableIds(target.version);
-    const bool remapTr1Pal = (target.version == GameVersion::TR1);
-    const auto palLut = remapTr1Pal ? BuildPaletteRemapLut(donor.tr1Palette, target.tr1Palette)
-                                    : std::array<std::uint8_t, 256>{};
-
-    // Stage all edits so target remains completely untouched if anything fails or hits limits.
-    std::unordered_map<std::uint16_t, std::uint16_t> tileMap;
-    std::unordered_map<std::uint16_t, std::uint16_t> objTexMap;
-    std::vector<std::uint16_t> newTilesOrdered;
-    std::vector<ObjectTexture> newObjTexOrdered;
-
-    std::vector<std::uint16_t> appendedMeshWords;
-    std::vector<std::uint32_t> appendedMeshPtrs;
-    struct PendingMoveableUpdate {
-        std::uint32_t objectId = 0;
-        std::uint16_t newStartingMesh = 0;
-    };
-    std::vector<PendingMoveableUpdate> pendingUpdates;
-
-    // Ensure appended meshData starts on a 4-byte boundary.
-    std::size_t baseMeshWords = target.meshData.size();
-    if ((baseMeshWords & 1u) != 0) {
-        appendedMeshWords.push_back(0);
-    }
-
-    const auto* donorMeshRaw = reinterpret_cast<const std::uint8_t*>(donor.meshData.data());
-    const std::size_t donorMeshTotalBytes = donor.meshData.size() * 2;
-
-    for (std::uint32_t objId : slotIds) {
-        const Moveable* donorMov = FindMoveable(donor, objId);
-        const Moveable* targetMov = FindMoveable(target, objId);
-        if (donorMov == nullptr || targetMov == nullptr) {
-            continue;
-        }
-        if (donorMov->numMeshes == 0 || donorMov->numMeshes != targetMov->numMeshes) {
-            continue;
-        }
-
-        const auto newStartMeshIdx = static_cast<std::uint16_t>(target.meshPointers.size() + appendedMeshPtrs.size());
-
-        for (std::uint16_t m = 0; m < donorMov->numMeshes; ++m) {
-            const std::uint32_t donorPtrIdx = donorMov->startingMesh + m;
-            if (donorPtrIdx >= donor.meshPointers.size()) {
-                outError = "Donor mesh pointer index out of range";
-                return false;
-            }
-            const std::uint32_t donorByteOff = donor.meshPointers[donorPtrIdx];
-            std::uint32_t meshByteSize = 0;
-            if (!GetMeshByteSize(donor, donorByteOff, meshByteSize) ||
-                donorByteOff + meshByteSize > donorMeshTotalBytes) {
-                outError = "Failed to measure donor mesh size";
-                return false;
-            }
-
-            std::vector<std::uint8_t> meshBuf(
-                donorMeshRaw + donorByteOff,
-                donorMeshRaw + donorByteOff + meshByteSize);
-
-            if (!RemapMeshAndCollectRefs(
-                    meshBuf, target.version, palLut, remapTr1Pal, donor,
-                    tileMap, objTexMap, newTilesOrdered, newObjTexOrdered,
-                    target.numTextiles, static_cast<std::uint32_t>(target.objectTextures.size()))) {
-                outError = "Failed to remap donor mesh textures";
-                return false;
-            }
-
-            // Pad to 4-byte alignment
-            while ((meshBuf.size() & 3u) != 0) {
-                meshBuf.push_back(0);
-            }
-
-            const auto newByteOff = static_cast<std::uint32_t>((baseMeshWords + appendedMeshWords.size()) * 2);
-            appendedMeshPtrs.push_back(newByteOff);
-
-            const std::size_t wordCount = meshBuf.size() / 2;
-            const std::size_t oldSize = appendedMeshWords.size();
-            appendedMeshWords.resize(oldSize + wordCount);
-            std::memcpy(appendedMeshWords.data() + oldSize, meshBuf.data(), meshBuf.size());
-            outStats.meshesCopied += 1;
-        }
-
-        pendingUpdates.push_back({objId, newStartMeshIdx});
-        outStats.moveablesReplaced += 1;
-    }
-
-    if (outStats.moveablesReplaced == 0) {
-        outError = "No matching Lara moveable slots found between donor and target";
-        return false;
-    }
-
-    if (target.numTextiles + newTilesOrdered.size() > kMaxTextilesSafe) {
-        outError = "Adding donor textiles would exceed safe texture page limit";
-        return false;
-    }
-    if (target.objectTextures.size() + newObjTexOrdered.size() > kMaxObjectTexturesSafe) {
-        outError = "Adding donor object textures would exceed safe limit";
-        return false;
-    }
-
-    // Commit staged changes into target.
-    for (std::uint16_t donorTile : newTilesOrdered) {
-        const std::size_t off8 = static_cast<std::size_t>(donorTile) * 65536;
-        if (remapTr1Pal) {
-            const std::size_t dstStart = target.textiles8.size();
-            target.textiles8.resize(dstStart + 65536);
-            for (std::size_t p = 0; p < 65536; ++p) {
-                target.textiles8[dstStart + p] = palLut[donor.textiles8[off8 + p]];
-            }
-        } else {
-            target.textiles8.insert(target.textiles8.end(),
-                                    donor.textiles8.begin() + static_cast<std::ptrdiff_t>(off8),
-                                    donor.textiles8.begin() + static_cast<std::ptrdiff_t>(off8 + 65536));
-        }
-
-        if (target.version == GameVersion::TR2 || target.version == GameVersion::TR3) {
-            const std::size_t off16 = static_cast<std::size_t>(donorTile) * 131072;
-            target.textiles16.insert(target.textiles16.end(),
-                                     donor.textiles16.begin() + static_cast<std::ptrdiff_t>(off16),
-                                     donor.textiles16.begin() + static_cast<std::ptrdiff_t>(off16 + 131072));
-        }
-    }
-    target.numTextiles += static_cast<std::uint32_t>(newTilesOrdered.size());
-    outStats.textilesAdded = static_cast<std::uint32_t>(newTilesOrdered.size());
-
-    target.objectTextures.insert(target.objectTextures.end(), newObjTexOrdered.begin(), newObjTexOrdered.end());
-    outStats.objectTexturesAdded = static_cast<std::uint32_t>(newObjTexOrdered.size());
-
-    target.meshData.insert(target.meshData.end(), appendedMeshWords.begin(), appendedMeshWords.end());
-    target.meshPointers.insert(target.meshPointers.end(), appendedMeshPtrs.begin(), appendedMeshPtrs.end());
-
-    for (const auto& u : pendingUpdates) {
-        if (Moveable* m = FindMoveable(target, u.objectId); m != nullptr) {
-            m->startingMesh = u.newStartingMesh;
-        }
-    }
-
-    return true;
+    PreloadManifest manifest;
+    return PreloadOutfitsIntoLevel({{"single", &donor}}, "single", target, manifest, outStats, outError);
 }
 
 } // namespace cmo::tr

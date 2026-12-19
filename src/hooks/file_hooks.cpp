@@ -54,6 +54,7 @@ std::unordered_map<HANDLE, VirtualFile> g_virtualFiles;
 std::unordered_map<HANDLE, TrackedHandle> g_trackedHandles;
 std::unordered_set<HMODULE> g_hookedModules;
 LevelInterceptCallback g_levelCallback;
+OutfitObservedCallback g_outfitCallback;
 std::string g_lastObservedOutfitTrm;
 
 // Guard against recursive hook re-entry while our own code reads files.
@@ -180,11 +181,16 @@ HANDLE WINAPI Hook_CreateFileW(
 
     std::string outfitTrm;
     if (IsOutfitTrmFile(relPath, outfitTrm)) {
+        OutfitObservedCallback outfitCbCopy;
         {
             std::lock_guard<std::mutex> lock(g_stateMutex);
             g_lastObservedOutfitTrm = outfitTrm;
+            outfitCbCopy = g_outfitCallback;
         }
         CMO_LOG_INFO("[IO] Observed outfit TRM open: %s", relPath.c_str());
+        if (outfitCbCopy) {
+            outfitCbCopy(outfitTrm);
+        }
     } else if (IsClassicLevelFile(relPath)) {
         LARGE_INTEGER fileSize = {};
         const BOOL gotSize = g_origGetFileSizeEx(handle, &fileSize);
@@ -454,6 +460,11 @@ bool InstallFileHooks(const std::wstring& gameDir) {
 void SetLevelInterceptCallback(LevelInterceptCallback cb) {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     g_levelCallback = std::move(cb);
+}
+
+void SetOutfitObservedCallback(OutfitObservedCallback cb) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    g_outfitCallback = std::move(cb);
 }
 
 std::string GetLastObservedOutfitTrm() {

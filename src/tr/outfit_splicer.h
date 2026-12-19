@@ -3,6 +3,9 @@
 #include "tr/level.h"
 
 #include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace cmo::tr {
 
@@ -13,14 +16,39 @@ struct SpliceStats {
     std::uint32_t objectTexturesAdded = 0;
 };
 
-// Splices Lara's classic outfit meshes and referenced textures from a donor level
-// into a target level in memory, preserving all target animations, rooms, and sounds.
-// Currently supports same-game splicing (TR1->TR1, TR2->TR2, TR3->TR3).
-// Returns false (leaving target unmodified) if incompatible or if limits would be exceeded.
+struct PreloadedOutfit {
+    std::string outfitId;
+    // Maps Lara moveable objectId (0, 1, 2, ..., 315) -> startingMesh index in target.meshPointers
+    std::unordered_map<std::uint32_t, std::uint16_t> slotStartingMesh;
+};
+
+struct PreloadManifest {
+    GameVersion version = GameVersion::Unknown;
+    std::vector<std::uint32_t> meshPointers;          // Final meshPointers table served to engine
+    std::vector<Moveable> originalLaraMoveables;       // Moveables as served to engine (for runtime struct matching)
+    std::unordered_map<std::string, PreloadedOutfit> outfits; // Includes "default" + every preloaded outfit
+};
+
+// Splices a single donor outfit into target (with UV sub-rect atlas packing).
 bool SpliceOutfitFromLevel(
     const LevelFile& donor,
     LevelFile& target,
     SpliceStats& outStats,
     std::string& outError);
+
+// Pre-splices multiple donor outfits into target using a shared UV sub-rect texture atlas,
+// optionally setting `activeOutfitId` as the initial active outfit in target.moveables.
+// Populates outManifest with meshPointer indices for "default" and every preloaded outfit
+// so runtime live swapping can switch outfits instantaneously without reloading the level.
+bool PreloadOutfitsIntoLevel(
+    const std::vector<std::pair<std::string, const LevelFile*>>& donors,
+    const std::string& activeOutfitId,
+    LevelFile& target,
+    PreloadManifest& outManifest,
+    SpliceStats& outStats,
+    std::string& outError);
+
+// Returns the list of Lara moveable object IDs for a given game version.
+std::vector<std::uint32_t> GetLaraMoveableIds(GameVersion ver);
 
 } // namespace cmo::tr

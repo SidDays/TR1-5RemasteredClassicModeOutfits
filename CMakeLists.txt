@@ -34,6 +34,7 @@ add_library(hid SHARED
     src/core/version.cpp
     src/hooks/iat_hook.cpp
     src/hooks/file_hooks.cpp
+    src/runtime/live_swap.cpp
 )
 
 target_include_directories(hid PRIVATE

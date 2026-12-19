@@ -118,4 +118,52 @@ bool ResolveOutfitDonor(
     return false;
 }
 
+std::vector<OutfitResolution> GetAvailableOutfitsForGame(
+    const std::wstring& gameDir,
+    const std::wstring& customAssetsDir,
+    bool autoExtractFromGameFiles,
+    GameVersion targetGame) {
+    std::vector<OutfitResolution> results;
+    std::unordered_map<std::string, std::size_t> seen;
+
+    // 1. Custom assets in CustomAssetsDir (takes precedence over built-ins with the same ID).
+    if (!customAssetsDir.empty()) {
+        fs::path customBase(customAssetsDir);
+        if (customBase.is_relative()) {
+            customBase = fs::path(gameDir) / customBase;
+        }
+        if (fs::is_directory(customBase)) {
+            const std::wstring targetExt = (targetGame == GameVersion::TR1) ? L".phd" : L".tr2";
+            for (const auto& entry : fs::directory_iterator(customBase)) {
+                if (!entry.is_regular_file()) continue;
+                std::wstring ext = entry.path().extension().wstring();
+                for (auto& ch : ext) {
+                    if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+                }
+                if (ext != targetExt) continue;
+                const std::string id = NormalizeOutfitId(entry.path().stem().string());
+                if (id.empty() || seen.count(id) > 0) continue;
+                seen[id] = results.size();
+                results.push_back(OutfitResolution{id, entry.path().wstring(), true});
+            }
+        }
+    }
+
+    // 2. Built-in game donors.
+    if (autoExtractFromGameFiles) {
+        for (const auto& [id, info] : GetBuiltinDonors()) {
+            if (info.game != targetGame || seen.count(id) > 0) {
+                continue;
+            }
+            const fs::path donorPath = fs::path(gameDir) / info.relPath;
+            if (fs::is_regular_file(donorPath)) {
+                seen[id] = results.size();
+                results.push_back(OutfitResolution{id, donorPath.wstring(), false});
+            }
+        }
+    }
+
+    return results;
+}
+
 } // namespace cmo::tr
