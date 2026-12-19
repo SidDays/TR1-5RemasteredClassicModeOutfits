@@ -9,6 +9,11 @@ struct Config {
     bool enableLogging = true;
     int logLevel = 1;
 
+    // Mode: "hybrid_trm" (render .TRM Lara/Hair in Classic mode — unlimited cross-game & custom outfits)
+    //    or "classic_splice" (native Classic .PHD/.TR2 pre-splicing)
+    std::string mode = "hybrid_trm";
+    bool enableOutfitMenuInClassic = true;
+
     bool autoExtractFromGameFiles = true;
     std::wstring customAssetsDir = L"ClassicOutfits";
     std::string fallbackMode = "default";

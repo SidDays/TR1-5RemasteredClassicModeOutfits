@@ -3,6 +3,7 @@
 #include "core/version.h"
 #include "hooks/file_hooks.h"
 #include "proxy/hid_proxy.h"
+#include "runtime/hybrid_trm.h"
 #include "runtime/live_swap.h"
 #include "tr/level.h"
 #include "tr/outfit_catalog.h"
@@ -78,7 +79,8 @@ DWORD WINAPI ModInitThread(LPVOID) {
         cfg.logLevel < 0 ? 0 : (cfg.logLevel > 2 ? 2 : cfg.logLevel));
     cmo::log::Init(gameDir + L"\\ClassicModeOutfits.log", cfg.enableLogging, maxLevel);
 
-    CMO_LOG_INFO("ClassicModeOutfits v0.2.0 initializing (hid.dll proxy active)");
+    CMO_LOG_INFO("ClassicModeOutfits v0.3.0 initializing (mode=%s, outfitMenuInClassic=%d)",
+                 cfg.mode.c_str(), cfg.enableOutfitMenuInClassic ? 1 : 0);
 
     if (!cfg.enabled) {
         CMO_LOG_INFO("Mod disabled via ClassicModeOutfits.ini; running in pure pass-through proxy mode.");
@@ -90,11 +92,21 @@ DWORD WINAPI ModInitThread(LPVOID) {
                  fp.exeName.c_str(), fp.timeDateStamp, fp.sizeOfImage);
     CMO_LOG_INFO("Host SHA-256: %s", fp.sha256.empty() ? "<unavailable>" : fp.sha256.c_str());
 
-    if (!cfg.forceOutfit.empty()) {
-        CMO_LOG_INFO("Manual ForceOutfit configured: %s", cfg.forceOutfit.c_str());
-    }
+    const bool useHybridTrm = (cfg.mode != "classic_splice");
 
-    cmo::hooks::SetLevelInterceptCallback(
+    cmo::hooks::SetGameDllLoadedCallback([cfg, useHybridTrm](HMODULE mod, const std::string& dllName) {
+        cmo::runtime::HybridPatchOptions opts;
+        opts.enableHybridTrmLara = useHybridTrm;
+        opts.enableOutfitMenuInClassic = cfg.enableOutfitMenuInClassic;
+        cmo::runtime::ApplyHybridPatchesToGameDll(mod, dllName.c_str(), opts);
+    });
+
+    if (!useHybridTrm) {
+        if (!cfg.forceOutfit.empty()) {
+            CMO_LOG_INFO("Manual ForceOutfit configured: %s", cfg.forceOutfit.c_str());
+        }
+
+        cmo::hooks::SetLevelInterceptCallback(
         [gameDir, cfg](const std::string& relPath,
                        const std::vector<std::uint8_t>& originalBytes,
                        std::vector<std::uint8_t>& outPatchedBuffer) -> bool {
@@ -177,12 +189,13 @@ DWORD WINAPI ModInitThread(LPVOID) {
         }
         cmo::runtime::TryLiveSwapOutfit(outfitTrm);
     });
+    } // end if (!useHybridTrm)
 
     if (!cmo::hooks::InstallFileHooks(gameDir)) {
         CMO_LOG_ERROR("Failed to install Win32 file-I/O hooks.");
     }
 
-    CMO_LOG_INFO("ClassicModeOutfits initialization complete (live mid-level outfit swapping active).");
+    CMO_LOG_INFO("ClassicModeOutfits initialization complete (mode=%s).", cfg.mode.c_str());
     return 0;
 }
 

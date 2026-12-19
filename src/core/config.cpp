@@ -36,6 +36,11 @@ Config LoadConfig(const std::wstring& gameDir) {
     cfg.enabled = GetPrivateProfileIntW(L"General", L"Enabled", 1, iniPath.c_str()) != 0;
     cfg.enableLogging = GetPrivateProfileIntW(L"General", L"EnableLogging", 1, iniPath.c_str()) != 0;
     cfg.logLevel = static_cast<int>(GetPrivateProfileIntW(L"General", L"LogLevel", 1, iniPath.c_str()));
+    cfg.mode = WideToUtf8(ReadIniString(iniPath, L"General", L"Mode", L"hybrid_trm"));
+    std::transform(cfg.mode.begin(), cfg.mode.end(), cfg.mode.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    cfg.enableOutfitMenuInClassic =
+        GetPrivateProfileIntW(L"General", L"EnableOutfitMenuInClassic", 1, iniPath.c_str()) != 0;
 
     cfg.autoExtractFromGameFiles =
         GetPrivateProfileIntW(L"Outfits", L"AutoExtractFromGameFiles", 1, iniPath.c_str()) != 0;

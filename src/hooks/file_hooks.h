@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Windows.h>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -24,6 +25,10 @@ void SetLevelInterceptCallback(LevelInterceptCallback cb);
 // Registers a callback invoked immediately whenever tomb123.exe opens an OUTFIT_*.TRM file.
 using OutfitObservedCallback = std::function<void(const std::string& outfitTrmName)>;
 void SetOutfitObservedCallback(OutfitObservedCallback cb);
+
+// Registers a callback invoked whenever tomb1.dll, tomb2.dll, or tomb3.dll is loaded (or already loaded).
+using GameDllLoadedCallback = std::function<void(HMODULE mod, const std::string& dllName)>;
+void SetGameDllLoadedCallback(GameDllLoadedCallback cb);
 
 // Returns the last observed Remastered outfit TRM filename (e.g. "OUTFIT_TR2_SWIM.TRM"), if any.
 std::string GetLastObservedOutfitTrm();

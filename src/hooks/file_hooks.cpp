@@ -55,6 +55,7 @@ std::unordered_map<HANDLE, TrackedHandle> g_trackedHandles;
 std::unordered_set<HMODULE> g_hookedModules;
 LevelInterceptCallback g_levelCallback;
 OutfitObservedCallback g_outfitCallback;
+GameDllLoadedCallback g_gameDllCallback;
 std::string g_lastObservedOutfitTrm;
 
 // Guard against recursive hook re-entry while our own code reads files.
@@ -411,6 +412,17 @@ void HookGameModuleFileIo(HMODULE mod, const char* label) {
                               reinterpret_cast<void**>(&g_origCloseHandle)) ? 1 : 0;
 
     CMO_LOG_INFO("[Hooks] Installed %d/5 file-I/O IAT hooks in %s", count, label);
+
+    if (IsGameDllName(label)) {
+        GameDllLoadedCallback dllCbCopy;
+        {
+            std::lock_guard<std::mutex> lock(g_stateMutex);
+            dllCbCopy = g_gameDllCallback;
+        }
+        if (dllCbCopy) {
+            dllCbCopy(mod, label);
+        }
+    }
 }
 
 } // namespace
@@ -465,6 +477,11 @@ void SetLevelInterceptCallback(LevelInterceptCallback cb) {
 void SetOutfitObservedCallback(OutfitObservedCallback cb) {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     g_outfitCallback = std::move(cb);
+}
+
+void SetGameDllLoadedCallback(GameDllLoadedCallback cb) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    g_gameDllCallback = std::move(cb);
 }
 
 std::string GetLastObservedOutfitTrm() {
