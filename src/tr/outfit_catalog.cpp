@@ -29,7 +29,7 @@ const std::unordered_map<std::string, BuiltinDonor>& GetBuiltinDonors() {
         {"tr2_classic", {GameVersion::TR2, L"2\\DATA\\WALL.TR2"}},
         {"tr2_gym",     {GameVersion::TR2, L"2\\DATA\\ASSAULT.TR2"}},
         {"tr2_home",    {GameVersion::TR2, L"2\\DATA\\HOUSE.TR2"}},
-        {"tr2_swim",    {GameVersion::TR2, L"2\\DATA\\RIG.TR2"}},
+        {"tr2_swim",    {GameVersion::TR2, L"2\\DATA\\UNWATER.TR2"}},
         {"tr2_tibet",   {GameVersion::TR2, L"2\\DATA\\SKIDOO.TR2"}},
         {"tr2_vegas",   {GameVersion::TR2, L"2\\DATA\\GM\\VEGAS.TR2"}},
 

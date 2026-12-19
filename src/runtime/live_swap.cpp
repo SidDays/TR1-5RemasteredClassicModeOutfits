@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace cmo::runtime {
@@ -34,6 +35,8 @@ tr::PreloadManifest g_manifest;
 std::string g_initialOutfitId = "default";
 std::string g_currentOutfitId = "default";
 RuntimeBindings g_bindings;
+// Static global lara.mesh_ptrs[15] address per game DLL (never moves across level loads!).
+std::unordered_map<HMODULE, std::uintptr_t*> g_cachedLaraPtrsByDll;
 
 const wchar_t* GameDllNameForVersion(tr::GameVersion v) {
     switch (v) {
@@ -293,67 +296,74 @@ bool EnsureBindingsLocked() {
         g_bindings.origMeshesSnapshot.assign(meshesArr, meshesArr + g_manifest.meshPointers.size());
     }
 
-    // Always scan against the pointers that lara.mesh_ptrs[0..14] was actually initialized to
-    // when the level loaded (g_initialOutfitId in origMeshesSnapshot), NOT g_currentOutfitId!
+    // Check per-DLL cache first: lara.mesh_ptrs[15] is a static global in tomb1/2/3.dll
+    // whose address never changes across level transitions.
+    if (auto cit = g_cachedLaraPtrsByDll.find(mod); cit != g_cachedLaraPtrsByDll.end()) {
+        g_bindings.laraMeshPtrs64 = cit->second;
+        g_bindings.resolved = true;
+        CMO_LOG_INFO("[LiveSwap] Reused cached %s lara.mesh_ptrs (meshes=%p, %zu entries)",
+                     tr::GameVersionName(g_manifest.version),
+                     static_cast<void*>(g_bindings.meshesArray),
+                     g_bindings.origMeshesSnapshot.size());
+        return true;
+    }
+
+    // Build candidate base meshes that lara.mesh_ptrs[0..14] could have been initialized from
+    // (initialOutfit, defaultOutfit, currentOutfit, and LARA=0 fallback for TR3 savegames).
     const std::uint32_t bodySlot = GetBodySlotForGame(g_manifest);
-    std::uint16_t initialBaseMesh = 0;
-    auto initIt = g_manifest.outfits.find(g_initialOutfitId);
-    if (initIt != g_manifest.outfits.end() && initIt->second.slotStartingMesh.count(bodySlot) > 0) {
-        initialBaseMesh = initIt->second.slotStartingMesh.at(bodySlot);
-    } else if (auto defIt = g_manifest.outfits.find("default");
-               defIt != g_manifest.outfits.end() && defIt->second.slotStartingMesh.count(bodySlot) > 0) {
-        initialBaseMesh = defIt->second.slotStartingMesh.at(bodySlot);
+    std::vector<std::uint16_t> candidateBases;
+    auto addCand = [&](const std::string& oid, std::uint32_t slot) {
+        auto it = g_manifest.outfits.find(oid);
+        if (it == g_manifest.outfits.end()) return;
+        auto sit = it->second.slotStartingMesh.find(slot);
+        if (sit == it->second.slotStartingMesh.end()) return;
+        if (std::find(candidateBases.begin(), candidateBases.end(), sit->second) == candidateBases.end()) {
+            candidateBases.push_back(sit->second);
+        }
+    };
+    addCand(g_initialOutfitId, bodySlot);
+    addCand("default", bodySlot);
+    addCand(g_currentOutfitId, bodySlot);
+    for (const auto& [oid, _] : g_manifest.outfits) {
+        addCand(oid, bodySlot);
+    }
+    if (bodySlot != 0) {
+        addCand(g_initialOutfitId, 0);
+        addCand("default", 0);
     }
 
     int bestMatch = 0;
-    g_bindings.laraMeshPtrs64 = FindLaraMeshPtrs64(
-        spans, g_bindings.origMeshesSnapshot.data(), g_bindings.origMeshesSnapshot.size(), initialBaseMesh, bestMatch);
-    if (g_bindings.laraMeshPtrs64 != nullptr) {
-        g_bindings.resolved = true;
+    std::uint16_t matchedBase = 0;
+    for (std::uint16_t baseMesh : candidateBases) {
+        int m = 0;
+        if (auto* ptrs = FindLaraMeshPtrs64(
+                spans, g_bindings.origMeshesSnapshot.data(), g_bindings.origMeshesSnapshot.size(), baseMesh, m);
+            ptrs != nullptr && m > bestMatch) {
+            bestMatch = m;
+            matchedBase = baseMesh;
+            g_bindings.laraMeshPtrs64 = ptrs;
+        }
     }
 
-    // Diagnostic: also count how many times meshesArray[activeBaseMesh + 0] appears anywhere in .data
-    // (helps identify if lara.mesh_ptrs is stored as 32-bit indices or in another struct).
-    int hipsPtrHits = 0;
-    int hipsIdx32Hits = 0;
-    if (g_bindings.laraMeshPtrs64 == nullptr && static_cast<std::size_t>(initialBaseMesh) + 15 <= g_bindings.origMeshesSnapshot.size()) {
-        const std::uintptr_t hipsPtr = g_bindings.origMeshesSnapshot[initialBaseMesh + 0];
-        for (const auto& span : spans) {
-            for (std::size_t off = 0; off + 8 <= span.size; off += 4) {
-                std::uintptr_t v = 0;
-                std::memcpy(&v, span.start + off, sizeof(v));
-                if (v == hipsPtr) ++hipsPtrHits;
-            }
-            for (std::size_t off = 0; off + 60 <= span.size; off += 4) {
-                std::int32_t i0 = 0, i2 = 0, i3 = 0, i5 = 0, i6 = 0;
-                std::memcpy(&i0, span.start + off + 0, 4);
-                std::memcpy(&i2, span.start + off + 8, 4);
-                std::memcpy(&i3, span.start + off + 12, 4);
-                std::memcpy(&i5, span.start + off + 20, 4);
-                std::memcpy(&i6, span.start + off + 24, 4);
-                if (i0 == initialBaseMesh + 0 && i2 == initialBaseMesh + 2 &&
-                    i3 == initialBaseMesh + 3 && i5 == initialBaseMesh + 5 &&
-                    i6 == initialBaseMesh + 6) {
-                    ++hipsIdx32Hits;
-                }
-            }
-        }
+    if (g_bindings.laraMeshPtrs64 != nullptr) {
+        g_bindings.resolved = true;
+        g_cachedLaraPtrsByDll[mod] = g_bindings.laraMeshPtrs64;
     }
 
     const auto dllBase = reinterpret_cast<std::uintptr_t>(mod);
     if (g_bindings.laraMeshPtrs64 != nullptr) {
-        CMO_LOG_INFO("[LiveSwap] Bound %s: meshes=%p (%zu entries), lara.mesh_ptrs=+0x%llX (matched %d/15 limbs!)",
+        CMO_LOG_INFO("[LiveSwap] Bound %s: meshes=%p (%zu entries), lara.mesh_ptrs=+0x%llX (matched %d/15 limbs, base=%u!)",
                      tr::GameVersionName(g_manifest.version),
                      static_cast<void*>(g_bindings.meshesArray),
                      g_bindings.origMeshesSnapshot.size(),
                      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(g_bindings.laraMeshPtrs64) - dllBase),
-                     bestMatch);
+                     bestMatch, matchedBase);
     } else {
-        CMO_LOG_INFO("[LiveSwap] Bound %s: meshes=%p (%zu entries), lara.mesh_ptrs=not-found (hipsPtrHits=%d, hipsIdx32Hits=%d, best=%d)",
+        CMO_LOG_INFO("[LiveSwap] Bound %s: meshes=%p (%zu entries), lara.mesh_ptrs=not-found (tried %zu bases)",
                      tr::GameVersionName(g_manifest.version),
                      static_cast<void*>(g_bindings.meshesArray),
                      g_bindings.origMeshesSnapshot.size(),
-                     hipsPtrHits, hipsIdx32Hits, bestMatch);
+                     candidateBases.size());
     }
     return true;
 }
@@ -457,9 +467,10 @@ bool TryLiveSwapOutfit(const std::string& outfitIdOrTrm) {
                 }
             }
             std::uint16_t srcStart = newBodyStart;
+            const bool isGymNoWeapons = (targetId == "tr1_gym" || targetId == "tr2_gym" || targetId == "tr3_gym");
             if (auto it = newOutfit.slotStartingMesh.find(matchedSlot); it != newOutfit.slotStartingMesh.end()) {
                 srcStart = it->second;
-            } else if (matchedSlot != bodySlot) {
+            } else if (matchedSlot != bodySlot && !isGymNoWeapons) {
                 if (auto defIt = defaultOutfit.slotStartingMesh.find(matchedSlot);
                     defIt != defaultOutfit.slotStartingMesh.end()) {
                     srcStart = defIt->second;

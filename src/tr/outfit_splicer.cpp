@@ -396,9 +396,9 @@ std::vector<std::uint32_t> GetLaraMoveableIds(GameVersion ver) {
         case GameVersion::TR2:
             return {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12};
         case GameVersion::TR3:
-            // In TR3, LARA_SKIN (315) + LARA_HAIR (2) + LARA_PISTOLS (1) keeps all 6 outfits
-            // comfortably under TR3's 4096 ObjectTexture limit even on large levels like ANTARC/JUNGLE.
-            return {315, 2, 1};
+            // In TR3, LARA_SKIN (315) + LARA_HAIR (2) keeps all 6 outfits (~1100 objTex total)
+            // comfortably under TR3's 4096 ObjectTexture limit on every level (including ANTARC & JUNGLE).
+            return {315, 2};
         default:
             return {};
     }
@@ -466,6 +466,11 @@ bool PreloadOutfitsIntoLevel(
         const std::size_t snapObjTex = newObjTexOrdered.size();
 
         for (std::uint32_t objId : slotIds) {
+            // In TR1 GYM.PHD, weapon slots (1..5) contain leftover Classic meshes, not Gym meshes.
+            // Skip weapon slots for tr1_gym so the Gym body outfit isn't mixed with Classic holsters/torso.
+            if (outfitId == "tr1_gym" && objId != 0) {
+                continue;
+            }
             const Moveable* donorMov = FindMoveable(donor, objId);
             const Moveable* targetMov = FindMoveable(target, objId);
             if (donorMov == nullptr || targetMov == nullptr) {
