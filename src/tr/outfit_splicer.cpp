@@ -396,9 +396,9 @@ std::vector<std::uint32_t> GetLaraMoveableIds(GameVersion ver) {
         case GameVersion::TR2:
             return {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12};
         case GameVersion::TR3:
-            // In TR3, LARA_SKIN (315) holds Lara's visible body; LARA (0) is the dummy skeleton.
-            // Prioritize LARA_SKIN + braid + main weapon slots to stay well under TR3's 4096 ObjectTexture cap.
-            return {315, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10};
+            // In TR3, LARA_SKIN (315) + LARA_HAIR (2) + LARA_PISTOLS (1) keeps all 6 outfits
+            // comfortably under TR3's 4096 ObjectTexture limit even on large levels like ANTARC/JUNGLE.
+            return {315, 2, 1};
         default:
             return {};
     }
