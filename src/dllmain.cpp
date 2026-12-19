@@ -3,9 +3,16 @@
 #include "core/version.h"
 #include "hooks/file_hooks.h"
 #include "proxy/hid_proxy.h"
+#include "tr/level.h"
+#include "tr/outfit_catalog.h"
+#include "tr/outfit_splicer.h"
 
 #include <Windows.h>
+#include <algorithm>
+#include <cctype>
+#include <fstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -62,11 +69,93 @@ DWORD WINAPI ModInitThread(LPVOID) {
         CMO_LOG_INFO("Manual ForceOutfit configured: %s", cfg.forceOutfit.c_str());
     }
 
+    cmo::hooks::SetLevelInterceptCallback(
+        [gameDir, cfg](const std::string& relPath,
+                       const std::vector<std::uint8_t>& originalBytes,
+                       std::vector<std::uint8_t>& outPatchedBuffer) -> bool {
+            // Never patch title screens.
+            std::string upper = relPath;
+            std::transform(upper.begin(), upper.end(), upper.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            if (upper.find("TITLE.PHD") != std::string::npos ||
+                upper.find("TITLE.TR2") != std::string::npos) {
+                return false;
+            }
+
+            const std::string requestedOutfit =
+                !cfg.forceOutfit.empty() ? cfg.forceOutfit : cmo::hooks::GetLastObservedOutfitTrm();
+            if (requestedOutfit.empty()) {
+                return false;
+            }
+
+            cmo::tr::LevelFile targetLevel;
+            std::string err;
+            if (!cmo::tr::ParseLevel(originalBytes, targetLevel, err)) {
+                CMO_LOG_ERROR("[Splice] Parse target %s failed: %s (falling back to default)",
+                              relPath.c_str(), err.c_str());
+                return false;
+            }
+
+            cmo::tr::OutfitResolution res;
+            if (!cmo::tr::ResolveOutfitDonor(
+                    gameDir, cfg.customAssetsDir, cfg.autoExtractFromGameFiles,
+                    targetLevel.version, requestedOutfit, res)) {
+                CMO_LOG_INFO("[Splice] No classic asset for '%s' in %s (falling back to level default)",
+                             requestedOutfit.c_str(), cmo::tr::GameVersionName(targetLevel.version));
+                return false;
+            }
+
+            std::ifstream donorStream(res.donorFilePath, std::ios::binary | std::ios::ate);
+            if (!donorStream) {
+                CMO_LOG_ERROR("[Splice] Failed to open donor for '%s' (falling back to default)",
+                              res.outfitId.c_str());
+                return false;
+            }
+            const auto donorSize = donorStream.tellg();
+            if (donorSize <= 0) {
+                return false;
+            }
+            std::vector<std::uint8_t> donorBytes(static_cast<std::size_t>(donorSize));
+            donorStream.seekg(0, std::ios::beg);
+            if (!donorStream.read(reinterpret_cast<char*>(donorBytes.data()), donorSize)) {
+                return false;
+            }
+
+            cmo::tr::LevelFile donorLevel;
+            if (!cmo::tr::ParseLevel(donorBytes, donorLevel, err)) {
+                CMO_LOG_ERROR("[Splice] Parse donor for '%s' failed: %s (falling back to default)",
+                              res.outfitId.c_str(), err.c_str());
+                return false;
+            }
+
+            cmo::tr::SpliceStats stats;
+            if (!cmo::tr::SpliceOutfitFromLevel(donorLevel, targetLevel, stats, err)) {
+                CMO_LOG_INFO("[Splice] Skipped '%s' -> %s: %s",
+                             res.outfitId.c_str(), relPath.c_str(), err.c_str());
+                return false;
+            }
+
+            if (!cmo::tr::SerializeLevel(targetLevel, outPatchedBuffer, err)) {
+                CMO_LOG_ERROR("[Splice] Serialize failed for %s: %s (falling back to default)",
+                              relPath.c_str(), err.c_str());
+                outPatchedBuffer.clear();
+                return false;
+            }
+
+            CMO_LOG_INFO("[Splice] Applied '%s' (%s) to %s: moveables=%u meshes=%u +textiles=%u +objTex=%u",
+                         res.outfitId.c_str(),
+                         res.isCustomAsset ? "custom" : "built-in",
+                         relPath.c_str(),
+                         stats.moveablesReplaced, stats.meshesCopied,
+                         stats.textilesAdded, stats.objectTexturesAdded);
+            return true;
+        });
+
     if (!cmo::hooks::InstallFileHooks(gameDir)) {
         CMO_LOG_ERROR("Failed to install Win32 file-I/O hooks.");
     }
 
-    CMO_LOG_INFO("Phase 2 initialization complete (file-I/O discovery active).");
+    CMO_LOG_INFO("ClassicModeOutfits initialization complete (in-memory outfit splicing active).");
     return 0;
 }
 

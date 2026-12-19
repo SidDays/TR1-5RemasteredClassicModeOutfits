@@ -1,0 +1,121 @@
+#include "tr/outfit_catalog.h"
+
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <unordered_map>
+
+namespace fs = std::filesystem;
+
+namespace cmo::tr {
+
+namespace {
+
+struct BuiltinDonor {
+    GameVersion game;
+    const wchar_t* relPath;
+};
+
+// Built-in classic outfits sourced directly from the player's own untouched game files.
+// Remastered-only outfits (such as tr1_bloody) are intentionally absent here so they check
+// CustomAssetsDir first and otherwise fall back cleanly to the level's default classic outfit.
+const std::unordered_map<std::string, BuiltinDonor>& GetBuiltinDonors() {
+    static const std::unordered_map<std::string, BuiltinDonor> kMap = {
+        // Tomb Raider I
+        {"tr1_classic", {GameVersion::TR1, L"1\\DATA\\LEVEL1.PHD"}},
+        {"tr1_gym",     {GameVersion::TR1, L"1\\DATA\\GYM.PHD"}},
+
+        // Tomb Raider II (+ Golden Mask)
+        {"tr2_classic", {GameVersion::TR2, L"2\\DATA\\WALL.TR2"}},
+        {"tr2_gym",     {GameVersion::TR2, L"2\\DATA\\ASSAULT.TR2"}},
+        {"tr2_home",    {GameVersion::TR2, L"2\\DATA\\HOUSE.TR2"}},
+        {"tr2_swim",    {GameVersion::TR2, L"2\\DATA\\RIG.TR2"}},
+        {"tr2_tibet",   {GameVersion::TR2, L"2\\DATA\\SKIDOO.TR2"}},
+        {"tr2_vegas",   {GameVersion::TR2, L"2\\DATA\\GM\\VEGAS.TR2"}},
+
+        // Tomb Raider III
+        {"tr3_classic", {GameVersion::TR3, L"3\\DATA\\JUNGLE.TR2"}},
+        {"tr3_gym",     {GameVersion::TR3, L"3\\DATA\\HOUSE.TR2"}},
+        {"tr3_nevada",  {GameVersion::TR3, L"3\\DATA\\NEVADA.TR2"}},
+        {"tr3_coast",   {GameVersion::TR3, L"3\\DATA\\SHORE.TR2"}},
+        {"tr3_catsuit", {GameVersion::TR3, L"3\\DATA\\ROOFS.TR2"}},
+        {"tr3_antarc",  {GameVersion::TR3, L"3\\DATA\\ANTARC.TR2"}},
+    };
+    return kMap;
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    return std::wstring(s.begin(), s.end());
+}
+
+} // namespace
+
+std::string NormalizeOutfitId(const std::string& rawName) {
+    std::string s = rawName;
+    const auto slash = s.find_last_of("\\/");
+    if (slash != std::string::npos) {
+        s = s.substr(slash + 1);
+    }
+
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    if (s.size() > 4 && s.substr(s.size() - 4) == ".trm") {
+        s.resize(s.size() - 4);
+    }
+    if (s.rfind("outfit_", 0) == 0) {
+        s = s.substr(7);
+    }
+    return s;
+}
+
+bool ResolveOutfitDonor(
+    const std::wstring& gameDir,
+    const std::wstring& customAssetsDir,
+    bool autoExtractFromGameFiles,
+    GameVersion targetGame,
+    const std::string& outfitIdOrTrm,
+    OutfitResolution& outResolution) {
+    outResolution = OutfitResolution{};
+    const std::string id = NormalizeOutfitId(outfitIdOrTrm);
+    if (id.empty()) {
+        return false;
+    }
+
+    outResolution.outfitId = id;
+
+    // 1. Check CustomAssetsDir first (supports user-provided donor .PHD / .TR2 files).
+    if (!customAssetsDir.empty()) {
+        fs::path customBase(customAssetsDir);
+        if (customBase.is_relative()) {
+            customBase = fs::path(gameDir) / customBase;
+        }
+        const std::wstring wideId = Utf8ToWide(id);
+        const wchar_t* preferredExt = (targetGame == GameVersion::TR1) ? L".phd" : L".tr2";
+        const fs::path candidate = customBase / (wideId + preferredExt);
+        if (fs::is_regular_file(candidate)) {
+            outResolution.donorFilePath = candidate.wstring();
+            outResolution.isCustomAsset = true;
+            return true;
+        }
+    }
+
+    // 2. Auto-extract from the player's own game files.
+    if (autoExtractFromGameFiles) {
+        const auto& builtins = GetBuiltinDonors();
+        auto it = builtins.find(id);
+        if (it != builtins.end() && it->second.game == targetGame) {
+            const fs::path donorPath = fs::path(gameDir) / it->second.relPath;
+            if (fs::is_regular_file(donorPath)) {
+                outResolution.donorFilePath = donorPath.wstring();
+                outResolution.isCustomAsset = false;
+                return true;
+            }
+        }
+    }
+
+    // 3. No classic asset available -> caller falls back cleanly to level default.
+    return false;
+}
+
+} // namespace cmo::tr

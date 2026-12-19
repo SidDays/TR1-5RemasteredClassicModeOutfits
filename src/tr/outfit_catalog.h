@@ -1,0 +1,30 @@
+#pragma once
+
+#include "tr/level.h"
+
+#include <string>
+
+namespace cmo::tr {
+
+struct OutfitResolution {
+    std::string outfitId;       // Normalized ID, e.g. "tr2_swim"
+    std::wstring donorFilePath; // Full path to donor .PHD/.TR2 file
+    bool isCustomAsset = false; // True if loaded from CustomAssetsDir
+};
+
+// Normalizes a Remastered outfit TRM filename (e.g. "OUTFIT_TR2_SWIM.TRM") or user string ("tr2_swim")
+// into a canonical lowercase outfit ID (e.g. "tr2_swim").
+std::string NormalizeOutfitId(const std::string& rawName);
+
+// Resolves a donor classic level file for the requested outfit ID and target game version.
+// Checks CustomAssetsDir first, then built-in game level files (when autoExtract is enabled).
+// Returns false if no classic asset is available (caller should fall back to level default).
+bool ResolveOutfitDonor(
+    const std::wstring& gameDir,
+    const std::wstring& customAssetsDir,
+    bool autoExtractFromGameFiles,
+    GameVersion targetGame,
+    const std::string& outfitIdOrTrm,
+    OutfitResolution& outResolution);
+
+} // namespace cmo::tr

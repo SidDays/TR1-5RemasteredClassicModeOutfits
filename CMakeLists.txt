@@ -9,6 +9,21 @@ if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "ClassicModeOutfits targets 64-bit Windows (x64) only.")
 endif()
 
+add_library(cmo_tr STATIC
+    src/tr/level.cpp
+    src/tr/outfit_splicer.cpp
+    src/tr/outfit_catalog.cpp
+)
+
+target_include_directories(cmo_tr PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+if(MSVC)
+    target_compile_options(cmo_tr PRIVATE /W4 /permissive- /EHsc)
+    set_property(TARGET cmo_tr PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 add_library(hid SHARED
     src/dllmain.cpp
     src/proxy/hid.def
@@ -41,6 +56,7 @@ if(MSVC)
 endif()
 
 target_link_libraries(hid PRIVATE
+    cmo_tr
     bcrypt
 )
 
@@ -49,3 +65,14 @@ set_target_properties(hid PROPERTIES
     OUTPUT_NAME "hid"
     PREFIX ""
 )
+
+add_executable(cmo_tool
+    src/tools/cmo_tool.cpp
+)
+
+target_link_libraries(cmo_tool PRIVATE cmo_tr)
+
+if(MSVC)
+    target_compile_options(cmo_tool PRIVATE /W4 /permissive- /EHsc)
+    set_property(TARGET cmo_tool PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
