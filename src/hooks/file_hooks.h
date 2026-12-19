@@ -1,0 +1,27 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace cmo::hooks {
+
+// Optional callback invoked when a .PHD or .TR2 level file is opened for reading.
+// Receives the sanitized relative path (e.g. "1\\DATA\\LEVEL1.PHD") and raw file bytes.
+// Return true and populate outPatchedBuffer to serve a modified in-memory buffer to the game.
+using LevelInterceptCallback = std::function<bool(
+    const std::string& relativePath,
+    const std::vector<std::uint8_t>& originalBytes,
+    std::vector<std::uint8_t>& outPatchedBuffer)>;
+
+// Installs Win32 file-I/O and LoadLibrary IAT hooks on tomb123.exe (and any loaded tomb1/2/3.dll).
+bool InstallFileHooks(const std::wstring& gameDir);
+
+// Registers a callback for in-memory level buffer interception (used in Phase 4+).
+void SetLevelInterceptCallback(LevelInterceptCallback cb);
+
+// Returns the last observed Remastered outfit TRM filename (e.g. "OUTFIT_TR2_SWIM.TRM"), if any.
+std::string GetLastObservedOutfitTrm();
+
+} // namespace cmo::hooks

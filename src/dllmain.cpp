@@ -1,6 +1,7 @@
 #include "core/config.h"
 #include "core/log.h"
 #include "core/version.h"
+#include "hooks/file_hooks.h"
 #include "proxy/hid_proxy.h"
 
 #include <Windows.h>
@@ -61,7 +62,11 @@ DWORD WINAPI ModInitThread(LPVOID) {
         CMO_LOG_INFO("Manual ForceOutfit configured: %s", cfg.forceOutfit.c_str());
     }
 
-    CMO_LOG_INFO("Phase 1 proxy initialization complete.");
+    if (!cmo::hooks::InstallFileHooks(gameDir)) {
+        CMO_LOG_ERROR("Failed to install Win32 file-I/O hooks.");
+    }
+
+    CMO_LOG_INFO("Phase 2 initialization complete (file-I/O discovery active).");
     return 0;
 }
 

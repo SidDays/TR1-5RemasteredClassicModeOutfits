@@ -17,6 +17,8 @@ add_library(hid SHARED
     src/core/log.cpp
     src/core/config.cpp
     src/core/version.cpp
+    src/hooks/iat_hook.cpp
+    src/hooks/file_hooks.cpp
 )
 
 target_include_directories(hid PRIVATE
