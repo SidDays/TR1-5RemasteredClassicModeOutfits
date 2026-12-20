@@ -14,16 +14,16 @@ namespace {
 struct BuiltinDonor {
     GameVersion game;
     const wchar_t* relPath;
+    std::uint32_t bodySlotOverride = 0xFFFFFFFFu;
 };
 
 // Built-in classic outfits sourced directly from the player's own untouched game files.
-// Remastered-only outfits (such as tr1_bloody) are intentionally absent here so they check
-// CustomAssetsDir first and otherwise fall back cleanly to the level's default classic outfit.
 const std::unordered_map<std::string, BuiltinDonor>& GetBuiltinDonors() {
     static const std::unordered_map<std::string, BuiltinDonor> kMap = {
         // Tomb Raider I
         {"tr1_classic", {GameVersion::TR1, L"1\\DATA\\LEVEL1.PHD"}},
         {"tr1_gym",     {GameVersion::TR1, L"1\\DATA\\GYM.PHD"}},
+        {"tr1_bloody",  {GameVersion::TR1, L"1\\DATA\\LEVEL3A.PHD", 5u}}, // LARA_EXTRA torn/bloody Lara in Lost Valley!
 
         // Tomb Raider II (+ Golden Mask)
         {"tr2_classic", {GameVersion::TR2, L"2\\DATA\\WALL.TR2"}},
@@ -112,6 +112,7 @@ bool ResolveOutfitDonor(
             if (fs::is_regular_file(donorPath)) {
                 outResolution.donorFilePath = donorPath.wstring();
                 outResolution.isCustomAsset = false;
+                outResolution.donorBodySlotOverride = it->second.bodySlotOverride;
                 return true;
             }
         }
@@ -165,6 +166,7 @@ bool ResolveOutfitDonorAnyGame(
             if (fs::is_regular_file(donorPath)) {
                 outResolution.donorFilePath = donorPath.wstring();
                 outResolution.isCustomAsset = false;
+                outResolution.donorBodySlotOverride = it->second.bodySlotOverride;
                 return true;
             }
         }

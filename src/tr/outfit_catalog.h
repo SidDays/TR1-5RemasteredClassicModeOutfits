@@ -10,6 +10,7 @@ struct OutfitResolution {
     std::string outfitId;       // Normalized ID, e.g. "tr2_swim"
     std::wstring donorFilePath; // Full path to donor .PHD/.TR2 file
     bool isCustomAsset = false; // True if loaded from CustomAssetsDir
+    std::uint32_t donorBodySlotOverride = 0xFFFFFFFFu; // Optional override (e.g. slot 5 in LEVEL3A.PHD for tr1_bloody)
 };
 
 // Normalizes a Remastered outfit TRM filename (e.g. "OUTFIT_TR2_SWIM.TRM") or user string ("tr2_swim")

@@ -424,10 +424,35 @@ std::vector<std::uint32_t> GetTargetLaraSlotIds(tr::GameVersion v) {
         case tr::GameVersion::TR2:
             return {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
         case tr::GameVersion::TR3:
-            return {315, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+            // Include BOTH slot 0 (LARA — used by tomb3.dll when drawing pistols for empty-holster thighs!)
+            // and slot 315 (LARA_SKIN) so pistol holsters always match the active outfit!
+            return {0, 315, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
         default:
             return {};
     }
+}
+
+// Returns true if a donor moveable's limb is a dummy placeholder mesh (sharing meshPointers[0]).
+// Note: in TR3, PISTOLS (slot 1) limb 1 genuinely resides at byte offset 0 (left thigh w/ pistol holster!).
+bool IsDonorLimbDummy(
+    const tr::LevelFile& donor,
+    std::uint32_t donorSlot,
+    std::uint16_t limb,
+    std::uint32_t donorMeshPtrIdx) {
+    if (donor.meshPointers.empty() || donorMeshPtrIdx >= donor.meshPointers.size()) {
+        return true;
+    }
+    const std::uint32_t dummyOff = donor.meshPointers[0];
+    const std::uint32_t byteOff = donor.meshPointers[donorMeshPtrIdx];
+    if (byteOff != dummyOff) {
+        return false;
+    }
+    if (donor.version == tr::GameVersion::TR3) {
+        // In TR3, slot 1 limb 1 IS the real left pistol holster thigh (stored at offset 0).
+        return !(donorSlot == 1 && limb == 1);
+    }
+    // In TR1 & TR2, slot 0 limb 0 IS Lara's real hips mesh (stored at offset 0).
+    return !(donorSlot == 0 && limb == 0);
 }
 
 // Maps a target game's weapon/hair slot ID to the closest equivalent slot ID in the donor game.
@@ -588,9 +613,17 @@ struct PackedRectLoc {
     int y = 0;
 };
 
-// Rewrites a single donor mesh into outMeshBytes, packing all textured & colored polys into
-// the multi-page 256x256 ARGB1555 atlas and allocating PhdObjectTextures starting at kReservedObjTexBase.
-bool ConvertDonorMesh(
+struct ConvertedMeshParts {
+    std::array<std::uint16_t, 5> header{};
+    std::vector<std::array<std::uint16_t, 3>> verts;
+    bool hasNormals = true;
+    std::vector<std::array<std::uint16_t, 3>> normals;
+    std::vector<std::uint16_t> lights;
+    std::vector<std::array<std::uint16_t, 5>> tquads;
+    std::vector<std::array<std::uint16_t, 4>> ttris;
+};
+
+bool ParseAndConvertDonorMesh(
     const tr::LevelFile& donor,
     std::uint32_t meshByteOffset,
     tr::GameVersion targetGame,
@@ -600,7 +633,8 @@ bool ConvertDonorMesh(
     std::unordered_map<std::uint64_t, PackedRectLoc>& packedRectCache,
     std::unordered_map<std::uint16_t, std::uint16_t>& solidColorTexCache,
     std::unordered_map<std::uint16_t, std::uint16_t>& donorTexToRuntimeTex,
-    std::vector<std::uint8_t>& outMeshBytes) {
+    ConvertedMeshParts& outParts) {
+    outParts = ConvertedMeshParts{};
     const std::size_t wordOff = meshByteOffset / 2;
     const auto& words = donor.meshData;
     if (wordOff + 6 > words.size()) return false;
@@ -609,26 +643,34 @@ bool ConvertDonorMesh(
     auto readI16 = [&](std::size_t& w) -> std::int16_t { return static_cast<std::int16_t>(words[w++]); };
 
     std::size_t w = wordOff;
-    std::vector<std::uint16_t> outWords;
-    outWords.reserve(256);
+    for (int i = 0; i < 5; ++i) outParts.header[i] = readU16(w);
 
-    // Header: center[3] + radius(int32 = 2 words) = 5 words
-    for (int i = 0; i < 5; ++i) outWords.push_back(readU16(w));
-
-    // Vertices
     if (w >= words.size()) return false;
     const std::int16_t numVerts = readI16(w);
     if (numVerts < 0 || w + static_cast<std::size_t>(numVerts) * 3 > words.size()) return false;
-    outWords.push_back(static_cast<std::uint16_t>(numVerts));
-    for (int i = 0; i < numVerts * 3; ++i) outWords.push_back(readU16(w));
+    outParts.verts.resize(static_cast<std::size_t>(numVerts));
+    for (int i = 0; i < numVerts; ++i) {
+        outParts.verts[static_cast<std::size_t>(i)] = {readU16(w), readU16(w), readU16(w)};
+    }
 
-    // Normals or Lights
     if (w >= words.size()) return false;
     const std::int16_t numNorms = readI16(w);
-    outWords.push_back(static_cast<std::uint16_t>(numNorms));
-    const std::size_t normWords = (numNorms > 0) ? static_cast<std::size_t>(numNorms) * 3 : static_cast<std::size_t>(-numNorms);
-    if (w + normWords > words.size()) return false;
-    for (std::size_t i = 0; i < normWords; ++i) outWords.push_back(readU16(w));
+    if (numNorms >= 0) {
+        outParts.hasNormals = true;
+        if (w + static_cast<std::size_t>(numNorms) * 3 > words.size()) return false;
+        outParts.normals.resize(static_cast<std::size_t>(numNorms));
+        for (int i = 0; i < numNorms; ++i) {
+            outParts.normals[static_cast<std::size_t>(i)] = {readU16(w), readU16(w), readU16(w)};
+        }
+    } else {
+        outParts.hasNormals = false;
+        const std::size_t count = static_cast<std::size_t>(-numNorms);
+        if (w + count > words.size()) return false;
+        outParts.lights.resize(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            outParts.lights[i] = readU16(w);
+        }
+    }
 
     auto getOrPackDonorTex = [&](std::uint16_t rawTexWord, bool isTri) -> std::uint16_t {
         const std::uint16_t dblFlag = (targetGame == tr::GameVersion::TR3) ? (rawTexWord & 0x8000u) : 0u;
@@ -720,32 +762,29 @@ bool ConvertDonorMesh(
         return runtimeTexId;
     };
 
-    // Read textured quads, textured tris, colored quads, colored tris
     if (w >= words.size()) return false;
     const std::int16_t numTQuads = readI16(w);
     if (numTQuads < 0 || w + static_cast<std::size_t>(numTQuads) * 5 > words.size()) return false;
-    std::vector<std::array<std::uint16_t, 5>> outTQuads;
-    outTQuads.reserve(static_cast<std::size_t>(numTQuads) + 8);
+    outParts.tquads.reserve(static_cast<std::size_t>(numTQuads) + 8);
     for (int i = 0; i < numTQuads; ++i) {
         std::array<std::uint16_t, 5> q{};
         for (int k = 0; k < 4; ++k) q[k] = readU16(w);
         q[4] = getOrPackDonorTex(readU16(w), false);
-        outTQuads.push_back(q);
+        outParts.tquads.push_back(q);
     }
 
     if (w >= words.size()) return false;
     const std::int16_t numTTris = readI16(w);
     if (numTTris < 0 || w + static_cast<std::size_t>(numTTris) * 4 > words.size()) return false;
-    std::vector<std::array<std::uint16_t, 4>> outTTris;
-    outTTris.reserve(static_cast<std::size_t>(numTTris) + 8);
+    outParts.ttris.reserve(static_cast<std::size_t>(numTTris) + 8);
     for (int i = 0; i < numTTris; ++i) {
         std::array<std::uint16_t, 4> t{};
         for (int k = 0; k < 3; ++k) t[k] = readU16(w);
         t[3] = getOrPackDonorTex(readU16(w), true);
-        outTTris.push_back(t);
+        outParts.ttris.push_back(t);
     }
 
-    // Promote colored quads -> textured quads (eliminates all 8-bit/16-bit palette clashes across games!)
+    // Promote colored quads -> textured quads
     if (w >= words.size()) return false;
     const std::int16_t numCQuads = readI16(w);
     if (numCQuads < 0 || w + static_cast<std::size_t>(numCQuads) * 5 > words.size()) return false;
@@ -753,7 +792,7 @@ bool ConvertDonorMesh(
         std::array<std::uint16_t, 5> q{};
         for (int k = 0; k < 4; ++k) q[k] = readU16(w);
         q[4] = getOrPackSolidTex(readU16(w));
-        outTQuads.push_back(q);
+        outParts.tquads.push_back(q);
     }
 
     // Promote colored tris -> textured tris
@@ -764,16 +803,42 @@ bool ConvertDonorMesh(
         std::array<std::uint16_t, 4> t{};
         for (int k = 0; k < 3; ++k) t[k] = readU16(w);
         t[3] = getOrPackSolidTex(readU16(w));
-        outTTris.push_back(t);
+        outParts.ttris.push_back(t);
     }
 
-    // Emit unified mesh (all textured, 0 colored)
-    outWords.push_back(static_cast<std::uint16_t>(outTQuads.size()));
-    for (const auto& q : outTQuads) {
+    return true;
+}
+
+void EmitConvertedMeshBytes(const ConvertedMeshParts& p, std::vector<std::uint8_t>& outMeshBytes) {
+    std::vector<std::uint16_t> outWords;
+    outWords.reserve(256);
+    for (std::uint16_t h : p.header) outWords.push_back(h);
+
+    outWords.push_back(static_cast<std::uint16_t>(p.verts.size()));
+    for (const auto& v : p.verts) {
+        outWords.push_back(v[0]);
+        outWords.push_back(v[1]);
+        outWords.push_back(v[2]);
+    }
+
+    if (p.hasNormals) {
+        outWords.push_back(static_cast<std::uint16_t>(p.normals.size()));
+        for (const auto& n : p.normals) {
+            outWords.push_back(n[0]);
+            outWords.push_back(n[1]);
+            outWords.push_back(n[2]);
+        }
+    } else {
+        outWords.push_back(static_cast<std::uint16_t>(-static_cast<std::int16_t>(p.lights.size())));
+        for (std::uint16_t l : p.lights) outWords.push_back(l);
+    }
+
+    outWords.push_back(static_cast<std::uint16_t>(p.tquads.size()));
+    for (const auto& q : p.tquads) {
         for (std::uint16_t v : q) outWords.push_back(v);
     }
-    outWords.push_back(static_cast<std::uint16_t>(outTTris.size()));
-    for (const auto& t : outTTris) {
+    outWords.push_back(static_cast<std::uint16_t>(p.ttris.size()));
+    for (const auto& t : p.ttris) {
         for (std::uint16_t v : t) outWords.push_back(v);
     }
     outWords.push_back(0); // numColoredQuads = 0
@@ -784,6 +849,87 @@ bool ConvertDonorMesh(
 
     outMeshBytes.resize(outWords.size() * 2);
     std::memcpy(outMeshBytes.data(), outWords.data(), outMeshBytes.size());
+}
+
+bool ConvertDonorMesh(
+    const tr::LevelFile& donor,
+    std::uint32_t meshByteOffset,
+    tr::GameVersion targetGame,
+    std::int32_t outfitPageBase,
+    MultiPageAtlas16& atlas,
+    std::vector<PhdObjectTexture>& outObjTex,
+    std::unordered_map<std::uint64_t, PackedRectLoc>& packedRectCache,
+    std::unordered_map<std::uint16_t, std::uint16_t>& solidColorTexCache,
+    std::unordered_map<std::uint16_t, std::uint16_t>& donorTexToRuntimeTex,
+    std::vector<std::uint8_t>& outMeshBytes) {
+    ConvertedMeshParts parts;
+    if (!ParseAndConvertDonorMesh(
+            donor, meshByteOffset, targetGame, outfitPageBase,
+            atlas, outObjTex, packedRectCache, solidColorTexCache, donorTexToRuntimeTex, parts)) {
+        return false;
+    }
+    EmitConvertedMeshBytes(parts, outMeshBytes);
+    return true;
+}
+
+// Composites two donor meshes in the same local space (used to overlay TR2/TR3's standalone
+// back-holstered shotgun mesh onto the donor's torso mesh for TR1!).
+bool ConvertAndMergeTwoDonorMeshes(
+    const tr::LevelFile& donor,
+    std::uint32_t baseMeshByteOffset,
+    std::uint32_t overlayMeshByteOffset,
+    tr::GameVersion targetGame,
+    std::int32_t outfitPageBase,
+    MultiPageAtlas16& atlas,
+    std::vector<PhdObjectTexture>& outObjTex,
+    std::unordered_map<std::uint64_t, PackedRectLoc>& packedRectCache,
+    std::unordered_map<std::uint16_t, std::uint16_t>& solidColorTexCache,
+    std::unordered_map<std::uint16_t, std::uint16_t>& donorTexToRuntimeTex,
+    std::vector<std::uint8_t>& outMeshBytes) {
+    ConvertedMeshParts a, b;
+    if (!ParseAndConvertDonorMesh(
+            donor, baseMeshByteOffset, targetGame, outfitPageBase,
+            atlas, outObjTex, packedRectCache, solidColorTexCache, donorTexToRuntimeTex, a)) {
+        return false;
+    }
+    if (!ParseAndConvertDonorMesh(
+            donor, overlayMeshByteOffset, targetGame, outfitPageBase,
+            atlas, outObjTex, packedRectCache, solidColorTexCache, donorTexToRuntimeTex, b)) {
+        EmitConvertedMeshBytes(a, outMeshBytes);
+        return true;
+    }
+
+    const auto baseVert = static_cast<std::uint16_t>(a.verts.size());
+    a.verts.insert(a.verts.end(), b.verts.begin(), b.verts.end());
+
+    if (a.hasNormals) {
+        if (b.hasNormals) {
+            a.normals.insert(a.normals.end(), b.normals.begin(), b.normals.end());
+        } else {
+            for (std::size_t i = 0; i < b.verts.size(); ++i) {
+                a.normals.push_back({0, static_cast<std::uint16_t>(-16384), 0});
+            }
+        }
+    } else {
+        if (!b.hasNormals) {
+            a.lights.insert(a.lights.end(), b.lights.begin(), b.lights.end());
+        } else {
+            for (std::size_t i = 0; i < b.verts.size(); ++i) {
+                a.lights.push_back(4096);
+            }
+        }
+    }
+
+    for (auto q : b.tquads) {
+        for (int k = 0; k < 4; ++k) q[k] = static_cast<std::uint16_t>(q[k] + baseVert);
+        a.tquads.push_back(q);
+    }
+    for (auto t : b.ttris) {
+        for (int k = 0; k < 3; ++k) t[k] = static_cast<std::uint16_t>(t[k] + baseVert);
+        a.ttris.push_back(t);
+    }
+
+    EmitConvertedMeshBytes(a, outMeshBytes);
     return true;
 }
 
@@ -814,8 +960,11 @@ bool ApplyDonorOutfitOnRenderThread(DynamicDllSlot& slot, const std::string& req
         return false;
     }
 
-    const std::uint32_t donorBodySlot = GetBodySlotForVersion(donor->version, donor.get());
+    const std::uint32_t defaultDonorBodySlot = GetBodySlotForVersion(donor->version, donor.get());
+    const std::uint32_t donorBodySlot =
+        (res.donorBodySlotOverride != 0xFFFFFFFFu) ? res.donorBodySlotOverride : defaultDonorBodySlot;
     const tr::Moveable* donorBodyMov = tr::FindMoveable(*donor, donorBodySlot);
+    const tr::Moveable* donorDefaultBodyMov = tr::FindMoveable(*donor, defaultDonorBodySlot);
     if (donorBodyMov == nullptr || donorBodyMov->numMeshes < 15) {
         CMO_LOG_ERROR("[Dynamic] Donor '%s' missing body slot %u", res.outfitId.c_str(), donorBodySlot);
         RestoreDefaultOutfit(slot);
@@ -856,11 +1005,56 @@ bool ApplyDonorOutfitOnRenderThread(DynamicDllSlot& slot, const std::string& req
         return heapOff;
     };
 
-    // Convert donor's body slot (15 limbs) first.
+    // Convert donor's body slot (15 limbs) first (falling back to default body slot if an override like
+    // TR1 LARA_EXTRA slot 5 has a dummy limb such as head).
     std::array<std::size_t, 15> donorBodyHeapOffs{};
+    std::array<std::uint32_t, 15> donorBodyByteOffs{};
     donorBodyHeapOffs.fill(SIZE_MAX);
+    donorBodyByteOffs.fill(0xFFFFFFFFu);
     for (std::uint16_t limb = 0; limb < 15; ++limb) {
-        donorBodyHeapOffs[limb] = convertAndStoreMesh(donorBodyMov->startingMesh + limb);
+        std::uint32_t ptrIdx = donorBodyMov->startingMesh + limb;
+        if (donorBodySlot != defaultDonorBodySlot && donorDefaultBodyMov != nullptr &&
+            IsDonorLimbDummy(*donor, donorBodySlot, limb, ptrIdx)) {
+            ptrIdx = donorDefaultBodyMov->startingMesh + limb;
+        }
+        if (ptrIdx < donor->meshPointers.size()) {
+            donorBodyByteOffs[limb] = donor->meshPointers[ptrIdx];
+        }
+        donorBodyHeapOffs[limb] = convertAndStoreMesh(ptrIdx);
+    }
+
+    // Pre-convert donor's PISTOLS (slot 1) thigh holsters (limbs 1 & 4) for clean cross-game holster fallback.
+    const tr::Moveable* donorPistolsMov = tr::FindMoveable(*donor, 1);
+    std::size_t donorPistolThighL = donorBodyHeapOffs[1];
+    std::size_t donorPistolThighR = donorBodyHeapOffs[4];
+    if (donorPistolsMov != nullptr && donorPistolsMov->numMeshes >= 5) {
+        if (!IsDonorLimbDummy(*donor, 1, 1, donorPistolsMov->startingMesh + 1)) {
+            donorPistolThighL = convertAndStoreMesh(donorPistolsMov->startingMesh + 1);
+        }
+        if (!IsDonorLimbDummy(*donor, 1, 4, donorPistolsMov->startingMesh + 4)) {
+            donorPistolThighR = convertAndStoreMesh(donorPistolsMov->startingMesh + 4);
+        }
+    }
+
+    // For TR1 targets with TR2/TR3 donors: composite donor's torso (limb 7) + TR2/TR3's standalone
+    // back-holstered shotgun mesh (SHOTGUN slot 3, limb 14) into one combined mesh!
+    std::size_t tr1BackShotgunTorsoOff = donorBodyHeapOffs[7];
+    if (slot.targetGame == tr::GameVersion::TR1 && donor->version != tr::GameVersion::TR1 &&
+        donorBodyByteOffs[7] != 0xFFFFFFFFu) {
+        const tr::Moveable* donorShotgunMov = tr::FindMoveable(*donor, 3);
+        if (donorShotgunMov != nullptr && donorShotgunMov->numMeshes >= 15 &&
+            !IsDonorLimbDummy(*donor, 3, 14, donorShotgunMov->startingMesh + 14)) {
+            const std::uint32_t backGunByteOff = donor->meshPointers[donorShotgunMov->startingMesh + 14];
+            std::vector<std::uint8_t> mergedBytes;
+            if (ConvertAndMergeTwoDonorMeshes(
+                    *donor, donorBodyByteOffs[7], backGunByteOff,
+                    slot.targetGame, slot.outfitPageIdx,
+                    atlas, newObjTex, packedRectCache, solidColorTexCache, donorTexToRuntimeTex,
+                    mergedBytes)) {
+                tr1BackShotgunTorsoOff = newMeshHeap.size();
+                newMeshHeap.insert(newMeshHeap.end(), mergedBytes.begin(), mergedBytes.end());
+            }
+        }
     }
 
     // Build per-target-slot mesh offset plans.
@@ -870,6 +1064,7 @@ bool ApplyDonorOutfitOnRenderThread(DynamicDllSlot& slot, const std::string& req
     };
     std::vector<SlotPlan> plans;
     const std::uint32_t targetBodySlot = GetBodySlotForVersion(slot.targetGame);
+    const bool sameGame = (slot.targetGame == donor->version);
     const bool isGymNoWeapons = (res.outfitId == "tr1_gym" || res.outfitId == "tr2_gym" || res.outfitId == "tr3_gym");
 
     for (const auto& saved : slot.origLaraSlots) {
@@ -881,7 +1076,12 @@ bool ApplyDonorOutfitOnRenderThread(DynamicDllSlot& slot, const std::string& req
         const tr::Moveable* donorMov =
             (mappedDonorSlot != 0xFFFFFFFFu) ? tr::FindMoveable(*donor, mappedDonorSlot) : nullptr;
 
-        if (saved.objectId == targetBodySlot) {
+        // Body slots: in TR3, BOTH slot 0 (LARA) and slot 315 (LARA_SKIN) hold Lara's active body skin!
+        const bool isTargetBodySlot =
+            (saved.objectId == targetBodySlot) ||
+            (slot.targetGame == tr::GameVersion::TR3 && saved.objectId == 0);
+
+        if (isTargetBodySlot) {
             for (std::uint16_t limb = 0; limb < saved.numMeshes && limb < 15; ++limb) {
                 plan.heapOffs[limb] = donorBodyHeapOffs[limb];
             }
@@ -893,16 +1093,61 @@ bool ApplyDonorOutfitOnRenderThread(DynamicDllSlot& slot, const std::string& req
                 }
             }
         } else {
-            // Weapon slots (pistols, shotgun, uzis, etc.)
+            // Weapon slots (pistols, shotgun, magnums/auto/deagle, uzis, harpoon, mp5/m16, grenade, rocket, flare)
             for (std::uint16_t limb = 0; limb < saved.numMeshes && limb < 15; ++limb) {
-                if (donorMov != nullptr && limb < donorMov->numMeshes && !isGymNoWeapons) {
-                    plan.heapOffs[limb] = convertAndStoreMesh(donorMov->startingMesh + limb);
+                // Special case: TR1 back-holstered shotgun torso (slot 2, limb 7) with TR2/TR3 donor!
+                if (slot.targetGame == tr::GameVersion::TR1 && saved.objectId == 2 && limb == 7 && !sameGame) {
+                    plan.heapOffs[limb] = tr1BackShotgunTorsoOff;
+                    continue;
+                }
+
+                if (sameGame && donorMov != nullptr && limb < donorMov->numMeshes && !isGymNoWeapons) {
+                    if (!IsDonorLimbDummy(*donor, mappedDonorSlot, limb, donorMov->startingMesh + limb)) {
+                        plan.heapOffs[limb] = convertAndStoreMesh(donorMov->startingMesh + limb);
+                    }
+                    // If donor limb is dummy (unused by that weapon), keep target's original dummy untouched.
+                } else if (!sameGame && !isGymNoWeapons) {
+                    // Cross-game weapon slot:
+                    // - Keep target game's NATIVE weapon hands (10, 13) for non-pistol weapons so TR2 Auto Pistols
+                    //   always show dual Auto Pistols, TR3 Deagle shows Deagle, etc. (never a dummy thigh in hand!).
+                    // - For PISTOLS (slot 1), donor's non-dummy pistols hands (10, 13) match nicely across all 3 games.
+                    // - For thigh holsters (1, 4), use donor's PISTOLS holster thighs (symmetric & matching outfit!).
+                    // - For TR2/TR3 back-gun mesh (limb 14 on shotgun/m16/mp5/harpoon/grenade/rocket), keep target's native gun!
+                    // - For other non-dummy limbs (e.g. Uzi firing head at limb 14), use donor if non-dummy.
+                    if (limb == 1) {
+                        plan.heapOffs[limb] = donorPistolThighL;
+                    } else if (limb == 4) {
+                        plan.heapOffs[limb] = donorPistolThighR;
+                    } else if (limb == 10 || limb == 13) {
+                        if (saved.objectId == 1 && donorMov != nullptr && limb < donorMov->numMeshes &&
+                            !IsDonorLimbDummy(*donor, mappedDonorSlot, limb, donorMov->startingMesh + limb)) {
+                            plan.heapOffs[limb] = convertAndStoreMesh(donorMov->startingMesh + limb);
+                        }
+                        // Else SIZE_MAX -> keep target level's native weapon-hand mesh!
+                    } else if (limb == 14) {
+                        // In TR2/TR3, limb 14 on shotgun/m16/mp5/harpoon/grenade/rocket is the back-weapon mesh,
+                        // whereas on UZIS (slot 5) it's Lara's Uzi-firing head!
+                        const bool isUziSlot =
+                            (slot.targetGame == tr::GameVersion::TR1 && saved.objectId == 4) ||
+                            (slot.targetGame != tr::GameVersion::TR1 && saved.objectId == 5);
+                        if (isUziSlot && donorMov != nullptr && limb < donorMov->numMeshes &&
+                            !IsDonorLimbDummy(*donor, mappedDonorSlot, limb, donorMov->startingMesh + limb)) {
+                            plan.heapOffs[limb] = convertAndStoreMesh(donorMov->startingMesh + limb);
+                        } else if (isUziSlot) {
+                            plan.heapOffs[limb] = donorBodyHeapOffs[14];
+                        }
+                        // Else SIZE_MAX -> keep target's native back-weapon mesh (M16, MP5, Harpoon, etc.)!
+                    } else if (limb == 7 && slot.targetGame == tr::GameVersion::TR1) {
+                        plan.heapOffs[limb] = donorBodyHeapOffs[7];
+                    }
+                    // Remaining unused dummy limbs stay SIZE_MAX (target's original).
                 } else {
-                    // Donor lacks this weapon slot (e.g., Gym outfit or cross-game weapon like Harpoon/MP5):
-                    // Keep target's weapon hands (10, 13) & back weapon on torso (7) if non-pistols,
-                    // while using donor's body legs/thighs/arms/head so Lara's outfit stays consistent!
-                    const bool isWeaponHandOrBack = (limb == 10 || limb == 13 || (saved.objectId != 1 && limb == 7));
-                    if (!isWeaponHandOrBack) {
+                    // Gym outfits (no weapon holsters): keep weapon hands (10, 13) & TR2/3 back weapons (14),
+                    // use donor's body limbs for thighs/torso/etc.
+                    const bool isNativeWeaponPart =
+                        (limb == 10 || limb == 13 ||
+                         (slot.targetGame != tr::GameVersion::TR1 && saved.objectId >= 3 && limb == 14));
+                    if (!isNativeWeaponPart) {
                         plan.heapOffs[limb] = donorBodyHeapOffs[limb];
                     }
                 }
