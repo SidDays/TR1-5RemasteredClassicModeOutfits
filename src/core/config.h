@@ -12,6 +12,8 @@ struct Config {
     // Mode: "hybrid_trm" (render .TRM Lara/Hair in Classic mode — unlimited cross-game & custom outfits)
     //    or "classic_splice" (native Classic .PHD/.TR2 pre-splicing)
     std::string mode = "hybrid_trm";
+    // LightingMode: "classic" (match Classic mode lighting) or "remastered"
+    std::string lightingMode = "classic";
     bool enableOutfitMenuInClassic = true;
 
     bool autoExtractFromGameFiles = true;

@@ -6,6 +6,7 @@ namespace cmo::runtime {
 
 struct HybridPatchOptions {
     bool enableHybridTrmLara = true;
+    bool useClassicLighting = true;
     bool enableOutfitMenuInClassic = true;
 };
 

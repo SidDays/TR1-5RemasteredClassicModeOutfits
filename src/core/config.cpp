@@ -39,6 +39,9 @@ Config LoadConfig(const std::wstring& gameDir) {
     cfg.mode = WideToUtf8(ReadIniString(iniPath, L"General", L"Mode", L"hybrid_trm"));
     std::transform(cfg.mode.begin(), cfg.mode.end(), cfg.mode.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    cfg.lightingMode = WideToUtf8(ReadIniString(iniPath, L"General", L"LightingMode", L"classic"));
+    std::transform(cfg.lightingMode.begin(), cfg.lightingMode.end(), cfg.lightingMode.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     cfg.enableOutfitMenuInClassic =
         GetPrivateProfileIntW(L"General", L"EnableOutfitMenuInClassic", 1, iniPath.c_str()) != 0;
 

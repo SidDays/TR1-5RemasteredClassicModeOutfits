@@ -79,8 +79,8 @@ DWORD WINAPI ModInitThread(LPVOID) {
         cfg.logLevel < 0 ? 0 : (cfg.logLevel > 2 ? 2 : cfg.logLevel));
     cmo::log::Init(gameDir + L"\\ClassicModeOutfits.log", cfg.enableLogging, maxLevel);
 
-    CMO_LOG_INFO("ClassicModeOutfits v0.3.0 initializing (mode=%s, outfitMenuInClassic=%d)",
-                 cfg.mode.c_str(), cfg.enableOutfitMenuInClassic ? 1 : 0);
+    CMO_LOG_INFO("ClassicModeOutfits v0.3.1 initializing (mode=%s, lighting=%s, outfitMenuInClassic=%d)",
+                 cfg.mode.c_str(), cfg.lightingMode.c_str(), cfg.enableOutfitMenuInClassic ? 1 : 0);
 
     if (!cfg.enabled) {
         CMO_LOG_INFO("Mod disabled via ClassicModeOutfits.ini; running in pure pass-through proxy mode.");
@@ -97,6 +97,7 @@ DWORD WINAPI ModInitThread(LPVOID) {
     cmo::hooks::SetGameDllLoadedCallback([cfg, useHybridTrm](HMODULE mod, const std::string& dllName) {
         cmo::runtime::HybridPatchOptions opts;
         opts.enableHybridTrmLara = useHybridTrm;
+        opts.useClassicLighting = (cfg.lightingMode != "remastered");
         opts.enableOutfitMenuInClassic = cfg.enableOutfitMenuInClassic;
         cmo::runtime::ApplyHybridPatchesToGameDll(mod, dllName.c_str(), opts);
     });
