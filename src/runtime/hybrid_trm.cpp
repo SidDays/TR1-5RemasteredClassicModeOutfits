@@ -593,11 +593,11 @@ void ApplyHybridPatchesToGameDll(HMODULE gameDll, const char* dllLabel, const Hy
         }
     }
 
-    // Patch 2: Un-grey the Outfit menu option while in Classic graphics mode
-    // AOB: 84 [80..BF] 54 08 00 00 75 03
-    if (opts.enableOutfitMenuInClassic && textSize >= 8) {
+    // Patch 2: Un-grey the Outfit menu & Photo Mode Outfit row while in Classic graphics mode
+    if (opts.enableOutfitMenuInClassic && textSize >= 30) {
         int menuPatched = 0;
         const std::uint8_t jmpShort[2] = {0xEB, 0x03};
+        const std::uint8_t nops2[2] = {0x90, 0x90};
         for (std::size_t i = 0; i + 8 <= textSize; ++i) {
             const std::uint8_t* p = textStart + i;
             if (p[0] == 0x84 && (p[1] >= 0x80 && p[1] <= 0xBF) &&
@@ -606,10 +606,43 @@ void ApplyHybridPatchesToGameDll(HMODULE gameDll, const char* dllLabel, const Hy
                 std::uint8_t* jneAddr = textStart + i + 6;
                 if (PatchBytes(jneAddr, jmpShort, sizeof(jmpShort))) {
                     ++menuPatched;
-                    CMO_LOG_INFO("[Hybrid] Un-greyed Outfit menu in Classic mode in %s at +0x%llX",
+                    CMO_LOG_INFO("[Hybrid] Unlocked Outfit menu in Classic mode in %s at +0x%llX",
                                  dllLabel,
                                  static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(jneAddr) - dllBase));
                 }
+            }
+        }
+        // Pause Menu Outfit row white text (all 1..41 supported in hybrid_trm)
+        for (std::size_t i = 0; i + 24 <= textSize; ++i) {
+            std::uint8_t* p = textStart + i;
+            if (p[0] == 0xF6 && (p[1] >= 0x80 && p[1] <= 0x87) &&
+                p[2] == 0x54 && p[3] == 0x08 && p[4] == 0x00 && p[5] == 0x00 && p[6] == 0x01 &&
+                p[7] == 0x74 && p[8] == 0x14 &&
+                p[9] == 0x81 && p[10] == 0x22 &&
+                p[11] == 0xFF && p[12] == 0xBF && p[13] == 0xFF && p[14] == 0xFF) {
+                if (PatchBytes(p + 7, nops2, sizeof(nops2))) {
+                    CMO_LOG_INFO("[Hybrid] Un-greyed Pause Menu Outfit row in %s at +0x%llX",
+                                 dllLabel,
+                                 static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(p + 7) - dllBase));
+                }
+                break;
+            }
+        }
+        // Photo Mode Outfit row white text (all 1..41 supported in hybrid_trm)
+        const std::uint8_t jmpWhite[2] = {0xEB, 0x1D};
+        for (std::size_t i = 0; i + 30 <= textSize; ++i) {
+            std::uint8_t* p = textStart + i;
+            if (p[0] == 0xF6 && (p[1] >= 0x80 && p[1] <= 0x87) &&
+                p[2] == 0x54 && p[3] == 0x08 && p[4] == 0x00 && p[5] == 0x00 && p[6] == 0x01 &&
+                p[7] == 0x75 && p[8] == 0x1D &&
+                p[17] == 0xFF && p[18] == 0xC0 && p[19] == 0x3B && p[20] == 0x05 &&
+                p[25] == 0x74 && p[26] == 0x0B) {
+                if (PatchBytes(p + 7, jmpWhite, sizeof(jmpWhite))) {
+                    CMO_LOG_INFO("[Hybrid] Un-greyed Photo Mode Outfit row in %s at +0x%llX",
+                                 dllLabel,
+                                 static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(p + 7) - dllBase));
+                }
+                break;
             }
         }
         if (menuPatched == 0) {

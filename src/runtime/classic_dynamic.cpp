@@ -77,10 +77,17 @@ struct DynamicDllSlot {
     std::vector<std::uint16_t> tr1LevelPages16;             // Pre-converted 16-bit ARGB1555 copies of TR1 level pages
     std::vector<std::vector<std::uint16_t>> outfitPages16;  // 1..4 256x256 16-bit ARGB1555 atlas pages for active outfit
     std::vector<std::uint8_t> outfitMeshHeap;               // Single active outfit's runtime classic meshes
+    std::vector<std::vector<std::uint8_t>> retiredHeaps;    // Kept alive per level so Photo Mode saved ptrs never dangle!
     std::unordered_map<std::uint32_t, std::vector<std::uintptr_t>> activeSlotPtrs;
     std::string appliedOutfitId = "default";
     std::int32_t lastSeenContextOutfitId = -1;
     bool texturesUploadedForOutfit = false;
+
+    // TR1-only Classic braid support (shows TR2/TR3 donor's 6-segment braid when wearing TR2/TR3 outfits in TR1!)
+    std::uint32_t tr1HasClassicBraid = 0;         // Read directly by 15-byte relay at tomb1.dll +0x55D5E
+    std::array<std::uintptr_t, 6> tr1HairPtrs{};  // Returned directly by 11-byte relay at tomb1.dll +0x55D78
+    std::int16_t* tr1HairMeshIdxPtr = nullptr;    // &objects[0xBD].mesh_index in tomb1.dll
+    bool tr1BraidHookInstalled = false;
 };
 
 constexpr std::size_t kMaxSlots = 4;
@@ -127,7 +134,8 @@ bool GetTextSection(HMODULE mod, std::uint8_t*& outStart, std::size_t& outSize) 
     return false;
 }
 
-std::uint8_t* AllocRelayNear(std::uintptr_t nearAddr, void* targetFn) {
+// Allocates a small RX code stub within +/- 1.5 GB of `nearAddr` so a 5-byte E8 CALL can reach it.
+std::uint8_t* AllocCodeStubNear(std::uintptr_t nearAddr, const std::uint8_t* code, std::size_t codeLen) {
     constexpr std::uintptr_t kStep = 0x10000;
     constexpr std::uintptr_t kMaxDist = 0x60000000;
 
@@ -146,14 +154,20 @@ std::uint8_t* AllocRelayNear(std::uintptr_t nearAddr, void* targetFn) {
     }
     if (mem == nullptr) return nullptr;
 
-    mem[0] = 0x48;
-    mem[1] = 0xB8;
-    const auto fnAddr = reinterpret_cast<std::uintptr_t>(targetFn);
-    std::memcpy(mem + 2, &fnAddr, sizeof(fnAddr));
-    mem[10] = 0xFF;
-    mem[11] = 0xE0;
-    FlushInstructionCache(GetCurrentProcess(), mem, 16);
+    std::memcpy(mem, code, codeLen);
+    FlushInstructionCache(GetCurrentProcess(), mem, codeLen);
     return mem;
+}
+
+std::uint8_t* AllocRelayNear(std::uintptr_t nearAddr, void* targetFn) {
+    std::uint8_t stub[12];
+    stub[0] = 0x48;
+    stub[1] = 0xB8;
+    const auto fnAddr = reinterpret_cast<std::uintptr_t>(targetFn);
+    std::memcpy(stub + 2, &fnAddr, sizeof(fnAddr));
+    stub[10] = 0xFF;
+    stub[11] = 0xE0;
+    return AllocCodeStubNear(nearAddr, stub, sizeof(stub));
 }
 
 std::uint8_t** FindContextPtrBefore(const std::uint8_t* aobAddr) {
@@ -485,8 +499,10 @@ std::uint32_t MapTargetSlotToDonorSlot(std::uint32_t targetSlot, tr::GameVersion
 void SnapshotLevelOriginalState(DynamicDllSlot& slot) {
     slot.origLaraSlots.clear();
     slot.activeSlotPtrs.clear();
+    slot.retiredHeaps.clear();
     slot.appliedOutfitId = "default";
     slot.texturesUploadedForOutfit = false;
+    slot.tr1HasClassicBraid = 0;
 
     std::uintptr_t* meshesArr = (slot.meshesPtrPtr != nullptr) ? *slot.meshesPtrPtr : nullptr;
     slot.lastMeshesBase = meshesArr;
@@ -575,34 +591,58 @@ void RestoreDefaultOutfit(DynamicDllSlot& slot) {
     }
 
     // 2. Remap lara.mesh_ptrs[0..14] back to the level's original pointers cleanly.
+    //    Always check body slot FIRST so weapon slots that reused a body limb (e.g. torso limb 7)
+    //    never accidentally restore a weapon slot's dummy placeholder onto Lara!
     if (slot.laraMeshPtrs != nullptr) {
         const std::uint32_t bodyId = GetBodySlotForVersion(slot.targetGame);
         const SavedMoveableSlot* bodySaved = FindSavedSlot(slot, bodyId);
+        const auto bodyActiveIt = slot.activeSlotPtrs.find(bodyId);
+
+        auto isPtrInAnyOutfitHeap = [&](std::uintptr_t ptr) -> bool {
+            const auto lo = reinterpret_cast<std::uintptr_t>(slot.outfitMeshHeap.data());
+            if (ptr >= lo && ptr < lo + slot.outfitMeshHeap.size()) return true;
+            for (const auto& h : slot.retiredHeaps) {
+                const auto hlo = reinterpret_cast<std::uintptr_t>(h.data());
+                if (ptr >= hlo && ptr < hlo + h.size()) return true;
+            }
+            return false;
+        };
+
         for (std::size_t limb = 0; limb < 15; ++limb) {
             const std::uintptr_t cur = slot.laraMeshPtrs[limb];
+            if (bodyActiveIt != slot.activeSlotPtrs.end() && limb < bodyActiveIt->second.size() &&
+                bodyActiveIt->second[limb] == cur) {
+                if (bodySaved != nullptr && limb < bodySaved->origPtrs.size()) {
+                    slot.laraMeshPtrs[limb] = bodySaved->origPtrs[limb];
+                }
+                continue;
+            }
+
             bool remapped = false;
-            for (const auto& [objId, activePtrs] : slot.activeSlotPtrs) {
-                if (limb < activePtrs.size() && activePtrs[limb] == cur) {
-                    if (const SavedMoveableSlot* orig = FindSavedSlot(slot, objId);
-                        orig != nullptr && limb < orig->origPtrs.size()) {
-                        slot.laraMeshPtrs[limb] = orig->origPtrs[limb];
-                        remapped = true;
-                        break;
+            const bool canBeWeaponLimb =
+                (limb == 1 || limb == 4 || limb == 10 || limb == 13 || limb == 14 ||
+                 (slot.targetGame == tr::GameVersion::TR1 && limb == 7));
+            if (canBeWeaponLimb) {
+                for (const auto& [objId, activePtrs] : slot.activeSlotPtrs) {
+                    if (objId == bodyId || (slot.targetGame == tr::GameVersion::TR3 && objId == 0)) continue;
+                    if (limb < activePtrs.size() && activePtrs[limb] == cur) {
+                        if (const SavedMoveableSlot* orig = FindSavedSlot(slot, objId);
+                            orig != nullptr && limb < orig->origPtrs.size()) {
+                            slot.laraMeshPtrs[limb] = orig->origPtrs[limb];
+                            remapped = true;
+                            break;
+                        }
                     }
                 }
             }
-            if (!remapped && bodySaved != nullptr && limb < bodySaved->origPtrs.size()) {
-                // Only touch if cur was pointing into our outfitMeshHeap
-                const auto heapLo = reinterpret_cast<std::uintptr_t>(slot.outfitMeshHeap.data());
-                const auto heapHi = heapLo + slot.outfitMeshHeap.size();
-                if (cur >= heapLo && cur < heapHi) {
-                    slot.laraMeshPtrs[limb] = bodySaved->origPtrs[limb];
-                }
+            if (!remapped && bodySaved != nullptr && limb < bodySaved->origPtrs.size() && isPtrInAnyOutfitHeap(cur)) {
+                slot.laraMeshPtrs[limb] = bodySaved->origPtrs[limb];
             }
         }
     }
 
     slot.activeSlotPtrs.clear();
+    slot.tr1HasClassicBraid = 0;
     slot.appliedOutfitId = "default";
     CMO_LOG_INFO("[Dynamic] Restored level default Classic outfit in %s", slot.dllLabel.c_str());
 }
@@ -872,12 +912,15 @@ bool ConvertDonorMesh(
     return true;
 }
 
-// Composites two donor meshes in the same local space (used to overlay TR2/TR3's standalone
-// back-holstered shotgun mesh onto the donor's torso mesh for TR1!).
+// Composites two donor meshes (used to overlay TR2/TR3's standalone back-holstered shotgun
+// mesh onto the donor's torso mesh for TR1, translating from head-joint space into torso space!).
 bool ConvertAndMergeTwoDonorMeshes(
     const tr::LevelFile& donor,
     std::uint32_t baseMeshByteOffset,
     std::uint32_t overlayMeshByteOffset,
+    std::int16_t overlayDx,
+    std::int16_t overlayDy,
+    std::int16_t overlayDz,
     tr::GameVersion targetGame,
     std::int32_t outfitPageBase,
     MultiPageAtlas16& atlas,
@@ -900,7 +943,12 @@ bool ConvertAndMergeTwoDonorMeshes(
     }
 
     const auto baseVert = static_cast<std::uint16_t>(a.verts.size());
-    a.verts.insert(a.verts.end(), b.verts.begin(), b.verts.end());
+    for (const auto& v : b.verts) {
+        const auto vx = static_cast<std::int16_t>(static_cast<std::int16_t>(v[0]) + overlayDx);
+        const auto vy = static_cast<std::int16_t>(static_cast<std::int16_t>(v[1]) + overlayDy);
+        const auto vz = static_cast<std::int16_t>(static_cast<std::int16_t>(v[2]) + overlayDz);
+        a.verts.push_back({static_cast<std::uint16_t>(vx), static_cast<std::uint16_t>(vy), static_cast<std::uint16_t>(vz)});
+    }
 
     if (a.hasNormals) {
         if (b.hasNormals) {
@@ -1046,8 +1094,11 @@ bool ApplyDonorOutfitOnRenderThread(DynamicDllSlot& slot, const std::string& req
             !IsDonorLimbDummy(*donor, 3, 14, donorShotgunMov->startingMesh + 14)) {
             const std::uint32_t backGunByteOff = donor->meshPointers[donorShotgunMov->startingMesh + 14];
             std::vector<std::uint8_t> mergedBytes;
+            // In TR2/TR3, SHOTGUN[14] is positioned in neck/head-joint space (Y=0 at neck),
+            // whereas TR1's SHOTGUN[7] is in torso space (neck at Y=-185, back offset Z=-22, X=-6).
             if (ConvertAndMergeTwoDonorMeshes(
                     *donor, donorBodyByteOffs[7], backGunByteOff,
+                    -6, -185, -22,
                     slot.targetGame, slot.outfitPageIdx,
                     atlas, newObjTex, packedRectCache, solidColorTexCache, donorTexToRuntimeTex,
                     mergedBytes)) {
@@ -1086,8 +1137,20 @@ bool ApplyDonorOutfitOnRenderThread(DynamicDllSlot& slot, const std::string& req
                 plan.heapOffs[limb] = donorBodyHeapOffs[limb];
             }
         } else if (saved.objectId == 2 && slot.targetGame != tr::GameVersion::TR1) {
-            // HAIR (braid): use donor's braid if available (TR2/TR3), else keep target level's braid.
-            if (donorMov != nullptr && donorMov->numMeshes >= saved.numMeshes) {
+            // HAIR (braid) in TR2/TR3:
+            // - For TR1 donors (which already have Lara's 1996 hair bun sculpted onto her head!),
+            //   hide the extra braid cleanly by pointing all 6 braid segments to an empty classic mesh!
+            // - For TR2/TR3 donors, use the donor's 6 braid meshes.
+            if (donor->version == tr::GameVersion::TR1) {
+                const std::size_t emptyOff = newMeshHeap.size();
+                // Valid 24-byte empty classic mesh: center[3]+radius(5w), 0 verts, 0 norms, 0 tquads, 0 ttris, 0 cquads, 0 ctris, pad
+                constexpr std::uint16_t kEmptyMesh[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                const auto* raw = reinterpret_cast<const std::uint8_t*>(kEmptyMesh);
+                newMeshHeap.insert(newMeshHeap.end(), raw, raw + sizeof(kEmptyMesh));
+                for (std::uint16_t m = 0; m < saved.numMeshes; ++m) {
+                    plan.heapOffs[m] = emptyOff;
+                }
+            } else if (donorMov != nullptr && donorMov->numMeshes >= saved.numMeshes) {
                 for (std::uint16_t m = 0; m < saved.numMeshes; ++m) {
                     plan.heapOffs[m] = convertAndStoreMesh(donorMov->startingMesh + m);
                 }
@@ -1156,7 +1219,28 @@ bool ApplyDonorOutfitOnRenderThread(DynamicDllSlot& slot, const std::string& req
         plans.push_back(std::move(plan));
     }
 
-    // 2. Write the outfit's ObjectTextures into the reserved top 512 slots [3584..4095].
+    // For TR1 targets with TR2/TR3 donors: convert the donor's 6-segment HAIR (slot 2) braid
+    // so tomb1.dll's built-in Classic braid renderer draws it with full physics & Classic lighting!
+    std::array<std::size_t, 6> tr1HairHeapOffs{};
+    tr1HairHeapOffs.fill(SIZE_MAX);
+    bool tr1BraidReady = false;
+    if (slot.targetGame == tr::GameVersion::TR1 && donor->version != tr::GameVersion::TR1 &&
+        slot.tr1BraidHookInstalled) {
+        const tr::Moveable* donorHairMov = tr::FindMoveable(*donor, 2);
+        if (donorHairMov != nullptr && donorHairMov->numMeshes >= 6) {
+            bool allOk = true;
+            for (std::uint16_t m = 0; m < 6; ++m) {
+                tr1HairHeapOffs[m] = convertAndStoreMesh(donorHairMov->startingMesh + m);
+                if (tr1HairHeapOffs[m] == SIZE_MAX) {
+                    allOk = false;
+                    break;
+                }
+            }
+            tr1BraidReady = allOk;
+        }
+    }
+
+    // 2. Write the outfit's ObjectTextures into the reserved top 1024 slots [3072..4095].
     if (!newObjTex.empty()) {
         std::memcpy(
             slot.objectTextures + kReservedObjTexBase,
@@ -1198,12 +1282,26 @@ bool ApplyDonorOutfitOnRenderThread(DynamicDllSlot& slot, const std::string& req
         }
     }
 
-    // 4. Commit the new mesh heap (keep old heap alive until pointers are repointed!).
-    std::vector<std::uint8_t> oldHeap = std::move(slot.outfitMeshHeap);
+    // 4. Commit the new mesh heap. Retire the old heap instead of freeing it mid-level so
+    //    any saved pointers (e.g. Photo Mode's backup of lara.mesh_ptrs) can NEVER dangle!
+    slot.tr1HasClassicBraid = 0; // Pause TR1 braid draw while swapping heap
+    const auto oldHeapLo = reinterpret_cast<std::uintptr_t>(slot.outfitMeshHeap.data());
+    const auto oldHeapHi = oldHeapLo + slot.outfitMeshHeap.size();
+    if (!slot.outfitMeshHeap.empty()) {
+        slot.retiredHeaps.push_back(std::move(slot.outfitMeshHeap));
+    }
     slot.outfitMeshHeap = std::move(newMeshHeap);
     const auto heapBase = reinterpret_cast<std::uintptr_t>(slot.outfitMeshHeap.data());
-    const auto oldHeapLo = reinterpret_cast<std::uintptr_t>(oldHeap.data());
-    const auto oldHeapHi = oldHeapLo + oldHeap.size();
+
+    if (tr1BraidReady) {
+        for (std::size_t m = 0; m < 6; ++m) {
+            slot.tr1HairPtrs[m] = heapBase + tr1HairHeapOffs[m];
+        }
+        if (slot.tr1HairMeshIdxPtr != nullptr) {
+            *slot.tr1HairMeshIdxPtr = 0;
+        }
+        slot.tr1HasClassicBraid = 1;
+    }
 
     std::unordered_map<std::uint32_t, std::vector<std::uintptr_t>> oldActivePtrs = std::move(slot.activeSlotPtrs);
     slot.activeSlotPtrs.clear();
@@ -1222,24 +1320,40 @@ bool ApplyDonorOutfitOnRenderThread(DynamicDllSlot& slot, const std::string& req
     }
 
     // 5. Update lara.mesh_ptrs[0..14] directly so Lara swaps live on this exact frame!
+    //    Check body slot FIRST so shared body limbs never mis-identify as weapon slots.
     if (slot.laraMeshPtrs != nullptr) {
         const auto bodyIt = slot.activeSlotPtrs.find(targetBodySlot);
+        const auto oldBodyIt = oldActivePtrs.find(targetBodySlot);
+        const SavedMoveableSlot* origBody = FindSavedSlot(slot, targetBodySlot);
+
         for (std::size_t limb = 0; limb < 15; ++limb) {
             const std::uintptr_t cur = slot.laraMeshPtrs[limb];
             std::uint32_t matchedObjId = targetBodySlot;
             bool matched = false;
 
-            // Match against previously active outfit pointers first.
-            for (const auto& [objId, ptrs] : oldActivePtrs) {
-                if (limb < ptrs.size() && ptrs[limb] == cur) {
-                    matchedObjId = objId;
-                    matched = true;
-                    break;
+            // Check body slot first (previously active, then level original).
+            if (oldBodyIt != oldActivePtrs.end() && limb < oldBodyIt->second.size() && oldBodyIt->second[limb] == cur) {
+                matchedObjId = targetBodySlot;
+                matched = true;
+            } else if (origBody != nullptr && limb < origBody->origPtrs.size() && origBody->origPtrs[limb] == cur) {
+                matchedObjId = targetBodySlot;
+                matched = true;
+            }
+
+            // Otherwise check weapon slots (previously active, then level original).
+            if (!matched) {
+                for (const auto& [objId, ptrs] : oldActivePtrs) {
+                    if (objId == targetBodySlot || (slot.targetGame == tr::GameVersion::TR3 && objId == 0)) continue;
+                    if (limb < ptrs.size() && ptrs[limb] == cur) {
+                        matchedObjId = objId;
+                        matched = true;
+                        break;
+                    }
                 }
             }
-            // Otherwise match against the level's original pointers.
             if (!matched) {
                 for (const auto& saved : slot.origLaraSlots) {
+                    if (saved.objectId == targetBodySlot || (slot.targetGame == tr::GameVersion::TR3 && saved.objectId == 0)) continue;
                     if (limb < saved.origPtrs.size() && saved.origPtrs[limb] == cur) {
                         matchedObjId = saved.objectId;
                         matched = true;
@@ -1301,9 +1415,14 @@ std::uint64_t DrawLaraTrmHook(std::uint64_t a1, std::uint64_t a2, std::uint64_t 
                 if (ctxOutfitId > 0) {
                     desiredId = OutfitIdFromContextEnum(ctxOutfitId, slot.targetGame);
                     if (desiredId.empty()) {
-                        // Remastered-only TRX_* ID (> 14): check if a custom donor matches last observed TRM
+                        // Remastered-only TRX_* ID (> 14): only use observed TRM if it is itself a trx_* ID,
+                        // preventing stale built-in TRM names from bleeding in!
                         std::lock_guard<std::mutex> lock(g_trmMutex);
-                        desiredId = g_lastObservedTrmOutfit;
+                        if (g_lastObservedTrmOutfit.rfind("trx_", 0) == 0) {
+                            desiredId = g_lastObservedTrmOutfit;
+                        } else {
+                            desiredId = "unsupported_" + std::to_string(ctxOutfitId);
+                        }
                     }
                 } else {
                     desiredId = "default";
@@ -1374,8 +1493,11 @@ void AttachClassicDynamicToGameDll(HMODULE gameDll, const char* dllLabel, const 
     }
     const auto dllBase = reinterpret_cast<std::uintptr_t>(gameDll);
 
-    // 1. Un-grey the Outfit menu in Classic mode (same AOB as hybrid_trm).
-    if (opts.enableOutfitMenuInClassic && textSize >= 8) {
+    // 1. Un-grey the Outfit menu & Photo Mode Outfit row in Classic mode:
+    //    - Unlock clicking/selecting the Outfit row in Classic mode (84 ?? 54 08 00 00 75 03)
+    //    - Pause/Extras menu text color: WHITE for supported Classic outfits (1..14), GREY for fallback (15..41)
+    //    - Photo Mode Outfit row text color: WHITE for supported Classic outfits (1..14), GREY for fallback (15..41)
+    if (opts.enableOutfitMenuInClassic && textSize >= 30) {
         const std::uint8_t jmpShort[2] = {0xEB, 0x03};
         for (std::size_t i = 0; i + 8 <= textSize; ++i) {
             const std::uint8_t* p = textStart + i;
@@ -1383,10 +1505,104 @@ void AttachClassicDynamicToGameDll(HMODULE gameDll, const char* dllLabel, const 
                 p[2] == 0x54 && p[3] == 0x08 && p[4] == 0x00 && p[5] == 0x00 &&
                 p[6] == 0x75 && p[7] == 0x03) {
                 if (PatchBytes(textStart + i + 6, jmpShort, sizeof(jmpShort))) {
-                    CMO_LOG_INFO("[Dynamic] Un-greyed Outfit menu in Classic mode in %s at +0x%llX",
+                    CMO_LOG_INFO("[Dynamic] Unlocked Outfit menu in Classic mode in %s at +0x%llX",
                                  dllLabel,
                                  static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(textStart + i + 6) - dllBase));
                 }
+            }
+        }
+
+        // 1b. Pause/Extras menu Outfit row selective un-grey:
+        // AOB: F6 [80..87] 54 08 00 00 01 74 14 81 22 FF BF FF FF 8B 05 <disp32>
+        for (std::size_t i = 0; i + 24 <= textSize; ++i) {
+            std::uint8_t* p = textStart + i;
+            if (p[0] == 0xF6 && (p[1] >= 0x80 && p[1] <= 0x87) &&
+                p[2] == 0x54 && p[3] == 0x08 && p[4] == 0x00 && p[5] == 0x00 && p[6] == 0x01 &&
+                p[7] == 0x74 && p[8] == 0x14 &&
+                p[9] == 0x81 && p[10] == 0x22 &&
+                p[11] == 0xFF && p[12] == 0xBF && p[13] == 0xFF && p[14] == 0xFF &&
+                p[15] == 0x8B && p[16] == 0x05) {
+                std::int32_t dSel = 0;
+                std::memcpy(&dSel, p + 17, 4);
+                const auto selOutfitPtr = reinterpret_cast<std::uintptr_t>(p + 21) + static_cast<std::intptr_t>(dSel);
+
+                // 43-byte stub:
+                //   test byte ptr [rcx+854h], 1 ; jne ret_white (+0x1E)
+                //   mov rax, selOutfitPtr ; mov eax, [rax] ; mov [rcx+348h], eax
+                //   cmp eax, 1 ; jl ret_grey (+8) ; cmp eax, 14 ; jg ret_grey (+3)
+                //   or al, 1 (ZF=0 -> WHITE) ; ret
+                // ret_grey:
+                //   cmp eax, eax (ZF=1 -> GREY) ; ret
+                std::uint8_t menuStub[43] = {
+                    p[0], p[1], 0x54, 0x08, 0x00, 0x00, 0x01,
+                    0x75, 0x1E,
+                    0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0x8B, 0x00,
+                    0x89, 0x81, 0x48, 0x03, 0x00, 0x00,
+                    0x83, 0xF8, 0x01,
+                    0x7C, 0x08,
+                    0x83, 0xF8, 0x0E,
+                    0x7F, 0x03,
+                    0x0C, 0x01,
+                    0xC3,
+                    0x39, 0xC0,
+                    0xC3
+                };
+                std::memcpy(menuStub + 11, &selOutfitPtr, sizeof(selOutfitPtr));
+                if (std::uint8_t* relay = AllocCodeStubNear(reinterpret_cast<std::uintptr_t>(p), menuStub, sizeof(menuStub))) {
+                    const std::intptr_t disp =
+                        reinterpret_cast<std::intptr_t>(relay) - reinterpret_cast<std::intptr_t>(p + 5);
+                    if (disp >= INT32_MIN && disp <= INT32_MAX) {
+                        std::uint8_t patch[7] = {0xE8, 0, 0, 0, 0, 0x90, 0x90};
+                        const auto r32 = static_cast<std::int32_t>(disp);
+                        std::memcpy(patch + 1, &r32, 4);
+                        if (PatchBytes(p, patch, sizeof(patch))) {
+                            CMO_LOG_INFO("[Dynamic] Selectively un-greyed Pause Menu Outfit row in %s at +0x%llX",
+                                         dllLabel,
+                                         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(p) - dllBase));
+                        }
+                    }
+                }
+                break;
+            }
+        }
+
+        // 1c. Photo Mode Outfit row selective un-grey:
+        // AOB: F6 [80..87] 54 08 00 00 01 75 1D ... FF C0 3B 05 <disp32> 74 0B
+        for (std::size_t i = 0; i + 30 <= textSize; ++i) {
+            std::uint8_t* p = textStart + i;
+            if (p[0] == 0xF6 && (p[1] >= 0x80 && p[1] <= 0x87) &&
+                p[2] == 0x54 && p[3] == 0x08 && p[4] == 0x00 && p[5] == 0x00 && p[6] == 0x01 &&
+                p[7] == 0x75 && p[8] == 0x1D &&
+                p[17] == 0xFF && p[18] == 0xC0 && p[19] == 0x3B && p[20] == 0x05 &&
+                p[25] == 0x74 && p[26] == 0x0B) {
+                std::uint8_t* cmpAddr = p + 19; // 6-byte `cmp eax, [saved_outfit_id]`
+                // 16-byte stub: ZF=1 (WHITE) for 1..14, ZF=0 (GREY) otherwise!
+                const std::uint8_t pmStub[16] = {
+                    0x83, 0xF8, 0x01, // cmp eax, 1
+                    0x7C, 0x08,       // jl  +8 -> [13]
+                    0x83, 0xF8, 0x0E, // cmp eax, 14
+                    0x7F, 0x03,       // jg  +3 -> [13]
+                    0x39, 0xC0,       // cmp eax, eax (ZF=1 -> WHITE!)
+                    0xC3,             // ret
+                    0x0C, 0x01,       // or al, 1     (ZF=0 -> GREY!)
+                    0xC3              // ret
+                };
+                if (std::uint8_t* relay = AllocCodeStubNear(reinterpret_cast<std::uintptr_t>(cmpAddr), pmStub, sizeof(pmStub))) {
+                    const std::intptr_t disp =
+                        reinterpret_cast<std::intptr_t>(relay) - reinterpret_cast<std::intptr_t>(cmpAddr + 5);
+                    if (disp >= INT32_MIN && disp <= INT32_MAX) {
+                        std::uint8_t patch[6] = {0xE8, 0, 0, 0, 0, 0x90};
+                        const auto r32 = static_cast<std::int32_t>(disp);
+                        std::memcpy(patch + 1, &r32, 4);
+                        if (PatchBytes(cmpAddr, patch, sizeof(patch))) {
+                            CMO_LOG_INFO("[Dynamic] Selectively un-greyed Photo Mode Outfit row in %s at +0x%llX",
+                                         dllLabel,
+                                         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(cmpAddr) - dllBase));
+                        }
+                    }
+                }
+                break;
             }
         }
     }
@@ -1605,6 +1821,95 @@ void AttachClassicDynamicToGameDll(HMODULE gameDll, const char* dllLabel, const 
                      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(laraMeshPtrs) - dllBase),
                      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(objectTextures) - dllBase),
                      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(texPagePtrs) - dllBase));
+
+        // For TR1: hook DrawHair's Classic braid gate (+0x55D5E) and mesh base load (+0x55D78)
+        // so TR2/TR3 outfits worn in TR1 display their full physics-driven Classic 6-segment braid!
+        // AOB: FF 51 18 85 C0 0F 84 ?? ?? ?? ?? 48 0F BF 0D ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 48 8B 05
+        if (gameVer == tr::GameVersion::TR1 && textSize >= 33) {
+            for (std::size_t i = 0; i + 33 <= textSize; ++i) {
+                std::uint8_t* p = textStart + i;
+                if (p[0] == 0xFF && p[1] == 0x51 && p[2] == 0x18 && p[3] == 0x85 && p[4] == 0xC0 &&
+                    p[5] == 0x0F && p[6] == 0x84 &&
+                    p[11] == 0x48 && p[12] == 0x0F && p[13] == 0xBF && p[14] == 0x0D &&
+                    p[19] == 0x48 && p[20] == 0x8D && p[21] == 0x15 &&
+                    p[26] == 0x48 && p[27] == 0x8B && p[28] == 0x05) {
+                    std::int32_t dIdx = 0;
+                    std::memcpy(&dIdx, p + 15, 4);
+                    slot.tr1HairMeshIdxPtr = reinterpret_cast<std::int16_t*>(
+                        reinterpret_cast<std::uintptr_t>(p + 19) + static_cast<std::intptr_t>(dIdx));
+
+                    // Stub 1 (15 bytes): mov rax, &slot.tr1HasClassicBraid ; mov eax, [rax] ; test eax, eax ; ret
+                    std::uint8_t gateStub[15];
+                    gateStub[0] = 0x48;
+                    gateStub[1] = 0xB8;
+                    const auto flagAddr = reinterpret_cast<std::uintptr_t>(&slot.tr1HasClassicBraid);
+                    std::memcpy(gateStub + 2, &flagAddr, sizeof(flagAddr));
+                    gateStub[10] = 0x8B;
+                    gateStub[11] = 0x00;
+                    gateStub[12] = 0x85;
+                    gateStub[13] = 0xC0;
+                    gateStub[14] = 0xC3;
+
+                    // Stub 2 (11 bytes): mov rax, &slot.tr1HairPtrs[0] ; ret
+                    std::uint8_t ptrsStub[11];
+                    ptrsStub[0] = 0x48;
+                    ptrsStub[1] = 0xB8;
+                    const auto ptrsAddr = reinterpret_cast<std::uintptr_t>(slot.tr1HairPtrs.data());
+                    std::memcpy(ptrsStub + 2, &ptrsAddr, sizeof(ptrsAddr));
+                    ptrsStub[10] = 0xC3;
+
+                    std::uint8_t* gateRelay = AllocCodeStubNear(reinterpret_cast<std::uintptr_t>(p), gateStub, sizeof(gateStub));
+                    std::uint8_t* ptrsRelay = AllocCodeStubNear(reinterpret_cast<std::uintptr_t>(p + 26), ptrsStub, sizeof(ptrsStub));
+                    if (gateRelay != nullptr && ptrsRelay != nullptr) {
+                        const std::intptr_t disp1 =
+                            reinterpret_cast<std::intptr_t>(gateRelay) - reinterpret_cast<std::intptr_t>(p + 5);
+                        const std::intptr_t disp2 =
+                            reinterpret_cast<std::intptr_t>(ptrsRelay) - reinterpret_cast<std::intptr_t>(p + 26 + 5);
+                        if (disp1 >= INT32_MIN && disp1 <= INT32_MAX && disp2 >= INT32_MIN && disp2 <= INT32_MAX) {
+                            std::uint8_t patchGate[5];
+                            patchGate[0] = 0xE8;
+                            const auto r1 = static_cast<std::int32_t>(disp1);
+                            std::memcpy(patchGate + 1, &r1, 4);
+
+                            std::uint8_t patchPtrs[7];
+                            patchPtrs[0] = 0xE8;
+                            const auto r2 = static_cast<std::int32_t>(disp2);
+                            std::memcpy(patchPtrs + 1, &r2, 4);
+                            patchPtrs[5] = 0x90;
+                            patchPtrs[6] = 0x90;
+
+                            if (PatchBytes(p, patchGate, sizeof(patchGate)) &&
+                                PatchBytes(p + 26, patchPtrs, sizeof(patchPtrs))) {
+                                // Also un-gate DrawLara's call to DrawHair in TR1 Classic mode
+                                // (located ~0x170..0x1A0 bytes after callToDrawLaraTrm: F6 80 54 08 00 00 01 74 37).
+                                bool ungatedCall = false;
+                                const std::uint8_t nops2[2] = {0x90, 0x90};
+                                for (std::size_t fwd = 0x100; fwd + 9 <= 0x220; ++fwd) {
+                                    std::uint8_t* q = callToDrawLaraTrm + fwd;
+                                    if (q + 9 > textStart + textSize) break;
+                                    if (q[0] == 0xF6 && (q[1] >= 0x80 && q[1] <= 0x87) &&
+                                        q[2] == 0x54 && q[3] == 0x08 && q[4] == 0x00 && q[5] == 0x00 && q[6] == 0x01 &&
+                                        q[7] == 0x74) {
+                                        if (PatchBytes(q + 7, nops2, sizeof(nops2))) {
+                                            ungatedCall = true;
+                                            CMO_LOG_INFO("[Dynamic] Un-gated TR1 DrawLara->DrawHair branch at +0x%llX",
+                                                         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(q + 7) - dllBase));
+                                        }
+                                        break;
+                                    }
+                                }
+                                slot.tr1BraidHookInstalled = ungatedCall;
+                                CMO_LOG_INFO("[Dynamic] Enabled on-demand Classic TR2/TR3 braid renderer in %s at +0x%llX (callUngated=%d)",
+                                             dllLabel,
+                                             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(p) - dllBase),
+                                             ungatedCall ? 1 : 0);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
     }
 }
 

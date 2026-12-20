@@ -22,8 +22,8 @@ const std::unordered_map<std::string, BuiltinDonor>& GetBuiltinDonors() {
     static const std::unordered_map<std::string, BuiltinDonor> kMap = {
         // Tomb Raider I
         {"tr1_classic", {GameVersion::TR1, L"1\\DATA\\LEVEL1.PHD"}},
-        {"tr1_gym",     {GameVersion::TR1, L"1\\DATA\\GYM.PHD"}},
-        {"tr1_bloody",  {GameVersion::TR1, L"1\\DATA\\LEVEL3A.PHD", 5u}}, // LARA_EXTRA torn/bloody Lara in Lost Valley!
+        {"tr1_gym",     {GameVersion::TR1, L"1\\DATA\\GYM.PHD", 5u}},      // LARA_EXTRA crop top + sweatpants in Croft Manor!
+        {"tr1_bloody",  {GameVersion::TR1, L"1\\DATA\\LEVEL3A.PHD", 5u}},  // LARA_EXTRA torn/bloody Lara in Lost Valley!
 
         // Tomb Raider II (+ Golden Mask)
         {"tr2_classic", {GameVersion::TR2, L"2\\DATA\\WALL.TR2"}},
@@ -31,7 +31,7 @@ const std::unordered_map<std::string, BuiltinDonor>& GetBuiltinDonors() {
         {"tr2_home",    {GameVersion::TR2, L"2\\DATA\\HOUSE.TR2"}},
         {"tr2_swim",    {GameVersion::TR2, L"2\\DATA\\UNWATER.TR2"}},
         {"tr2_tibet",   {GameVersion::TR2, L"2\\DATA\\SKIDOO.TR2"}},
-        {"tr2_vegas",   {GameVersion::TR2, L"2\\DATA\\GM\\VEGAS.TR2"}},
+        {"tr2_vegas",   {GameVersion::TR2, L"2\\DATA\\GM\\LEVEL5.TR2"}},
 
         // Tomb Raider III
         {"tr3_classic", {GameVersion::TR3, L"3\\DATA\\JUNGLE.TR2"}},
