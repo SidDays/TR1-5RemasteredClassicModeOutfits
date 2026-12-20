@@ -215,6 +215,31 @@ bool GetTextSection(HMODULE mod, std::uint8_t*& outStart, std::size_t& outSize) 
     return false;
 }
 
+std::uint8_t* AllocCodeStubNear(std::uintptr_t sourceAddr, const std::uint8_t* code, std::size_t codeSize) {
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const std::uintptr_t gran = si.dwAllocationGranularity;
+    const std::uintptr_t start = (sourceAddr > 0x40000000ull) ? (sourceAddr - 0x40000000ull) : gran;
+    const std::uintptr_t end = sourceAddr + 0x40000000ull;
+
+    for (std::uintptr_t addr = (start & ~(gran - 1)); addr < end; addr += gran) {
+        auto* p = static_cast<std::uint8_t*>(
+            VirtualAlloc(reinterpret_cast<void*>(addr), std::max<std::size_t>(64, codeSize),
+                         MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (p != nullptr) {
+            const std::intptr_t diff =
+                reinterpret_cast<std::intptr_t>(p) - static_cast<std::intptr_t>(sourceAddr + 5);
+            if (diff >= INT32_MIN && diff <= INT32_MAX) {
+                std::memcpy(p, code, codeSize);
+                FlushInstructionCache(GetCurrentProcess(), p, codeSize);
+                return p;
+            }
+            VirtualFree(p, 0, MEM_RELEASE);
+        }
+    }
+    return nullptr;
+}
+
 std::uint8_t* AllocNearRelay(std::uintptr_t sourceAddr, void* targetFn) {
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
@@ -1723,6 +1748,115 @@ void AttachClassicDynamicTr45ToGameDll(HMODULE gameDll, const char* dllLabel, co
             CMO_LOG_INFO("[TR45] Hooked AdjustObjectTextureUVs call in %s", dllLabel);
         } else {
             CMO_LOG_ERROR("[TR45] Failed to hook AdjustObjectTextureUVs call in %s", dllLabel);
+        }
+    }
+
+    // 7. Selective Outfit menu & Photo Mode un-greying in Classic mode:
+    //    Build a 24-bit bitmask of outfits that actually have a Classic donor available
+    //    (including TR1-3 cross-game outfits if present and any custom ClassicOutfits\ files).
+    //    Supported outfits render WHITE; unsupported Remastered-only outfits stay GREY.
+    if (opts.enableOutfitMenuInClassic && textSize >= 64) {
+        std::uint32_t supportedMask = 0;
+        int supportedCount = 0;
+        for (std::int32_t oid = 0; oid < 24; ++oid) {
+            const char* name = MapTr45OutfitId(oid);
+            if (name == nullptr) continue;
+            tr::OutfitResolution probe;
+            if (tr::ResolveOutfitDonorAnyGame(
+                    opts.gameDir, opts.customAssetsDir, opts.autoExtractFromGameFiles,
+                    slot.targetGame, name, probe, opts.tr123GameDir)) {
+                supportedMask |= (1u << static_cast<std::uint32_t>(oid));
+                ++supportedCount;
+            }
+        }
+        CMO_LOG_INFO("[TR45] Classic supported outfit bitmask in %s: 0x%06X (%d/24)",
+                     dllLabel, supportedMask, supportedCount);
+
+        // 7a. Photo Mode Outfit row value color (in-place 17-byte patch, no stub needed):
+        //     AOB: F6 80 E4 09 00 00 01 74 15 33 C0 48 6B C9 78
+        //     Classic branch at +0x1E (17 bytes): 33 C0 8B D0 48 8B 05 <disp32> 3B 48 34 0F 95 C2
+        for (std::size_t i = 0; i + 0x30 <= textSize; ++i) {
+            std::uint8_t* p = textStart + i;
+            if (p[0] == 0xF6 && p[1] == 0x80 && p[2] == 0xE4 && p[3] == 0x09 &&
+                p[4] == 0x00 && p[5] == 0x00 && p[6] == 0x01 && p[7] == 0x74 && p[8] == 0x15 &&
+                p[9] == 0x33 && p[10] == 0xC0 && p[11] == 0x48 && p[12] == 0x6B &&
+                p[13] == 0xC9 && p[14] == 0x78 &&
+                p[0x1E] == 0x33 && p[0x1F] == 0xC0 && p[0x20] == 0x8B && p[0x21] == 0xD0 &&
+                p[0x22] == 0x48 && p[0x23] == 0x8B && p[0x24] == 0x05 &&
+                p[0x29] == 0x3B && p[0x2A] == 0x48 && p[0x2B] == 0x34 &&
+                p[0x2C] == 0x0F && p[0x2D] == 0x95 && p[0x2E] == 0xC2) {
+                std::uint8_t pmPatch[17] = {
+                    0x31, 0xD2,                   // xor edx, edx
+                    0xB8, 0, 0, 0, 0,             // mov eax, supportedMask
+                    0x0F, 0xA3, 0xC8,             // bt  eax, ecx
+                    0x0F, 0x93, 0xC2,             // setnc dl (dl=0 WHITE if supported, dl=1 GREY if unsupported)
+                    0x90, 0x90, 0x90, 0x90        // nop x4
+                };
+                std::memcpy(pmPatch + 3, &supportedMask, 4);
+                if (PatchBytes(p + 0x1E, pmPatch, sizeof(pmPatch))) {
+                    CMO_LOG_INFO("[TR45] Selectively un-greyed Photo Mode Outfit row in %s", dllLabel);
+                }
+                break;
+            }
+        }
+
+        // 7b. Pause / Options Menu Outfit row color:
+        //     AOB: B8 0A 00 00 00 0F 43 CD F6 83 E4 09 00 00 01 44 0F B6 C1 44 0F 44 C0
+        for (std::size_t i = 0x50; i + 24 <= textSize; ++i) {
+            std::uint8_t* p = textStart + i;
+            if (p[0] == 0xB8 && p[1] == 0x0A && p[2] == 0x00 && p[3] == 0x00 && p[4] == 0x00 &&
+                p[5] == 0x0F && p[6] == 0x43 && p[7] == 0xCD &&
+                p[8] == 0xF6 && p[9] == 0x83 && p[10] == 0xE4 && p[11] == 0x09 &&
+                p[12] == 0x00 && p[13] == 0x00 && p[14] == 0x01 &&
+                p[15] == 0x44 && p[16] == 0x0F && p[17] == 0xB6 && p[18] == 0xC1 &&
+                p[19] == 0x44 && p[20] == 0x0F && p[21] == 0x44 && p[22] == 0xC0) {
+                // Locate `movsxd rax, dword ptr [g_menu_outfit_id]` (48 63 05 <disp32>) just above
+                std::uintptr_t selOutfitAddr = 0;
+                for (std::size_t back = 7; back <= 0x60 && back <= i; ++back) {
+                    const std::uint8_t* q = p - back;
+                    if (q[0] == 0x48 && q[1] == 0x63 && q[2] == 0x05) {
+                        std::int32_t d = 0;
+                        std::memcpy(&d, q + 3, 4);
+                        selOutfitAddr = reinterpret_cast<std::uintptr_t>(q + 7) + static_cast<std::intptr_t>(d);
+                        break;
+                    }
+                }
+                if (selOutfitAddr != 0) {
+                    std::uint8_t* testSite = p + 8; // 7-byte `test byte ptr [rbx+9E4h], 1`
+                    std::uint8_t menuStub[41] = {
+                        0xF6, 0x83, 0xE4, 0x09, 0x00, 0x00, 0x01, // [00] test byte ptr [rbx+9E4h], 1
+                        0x75, 0x1C,                               // [07] jne  +0x1C -> [37] ret (ZF=0 WHITE)
+                        0x50,                                     // [09] push rax
+                        0x52,                                     // [10] push rdx
+                        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,       // [11] mov  rax, selOutfitAddr
+                        0x8B, 0x00,                               // [21] mov  eax, [rax]
+                        0xBA, 0, 0, 0, 0,                         // [23] mov  edx, supportedMask
+                        0x0F, 0xA3, 0xC2,                         // [28] bt   edx, eax
+                        0x5A,                                     // [31] pop  rdx
+                        0x58,                                     // [32] pop  rax
+                        0x72, 0x03,                               // [33] jc   +3 -> [38]
+                        0x39, 0xE4,                               // [35] cmp  esp, esp (ZF=1 GREY)
+                        0xC3,                                     // [37] ret
+                        0x85, 0xE4,                               // [38] test esp, esp (ZF=0 WHITE)
+                        0xC3                                      // [40] ret
+                    };
+                    std::memcpy(menuStub + 13, &selOutfitAddr, sizeof(selOutfitAddr));
+                    std::memcpy(menuStub + 24, &supportedMask, sizeof(supportedMask));
+                    if (std::uint8_t* stub = AllocCodeStubNear(reinterpret_cast<std::uintptr_t>(testSite), menuStub, sizeof(menuStub))) {
+                        const std::intptr_t disp =
+                            reinterpret_cast<std::intptr_t>(stub) - reinterpret_cast<std::intptr_t>(testSite + 5);
+                        if (disp >= INT32_MIN && disp <= INT32_MAX) {
+                            std::uint8_t patch[7] = {0xE8, 0, 0, 0, 0, 0x90, 0x90};
+                            const auto r32 = static_cast<std::int32_t>(disp);
+                            std::memcpy(patch + 1, &r32, 4);
+                            if (PatchBytes(testSite, patch, sizeof(patch))) {
+                                CMO_LOG_INFO("[TR45] Selectively un-greyed Pause Menu Outfit row in %s", dllLabel);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
         }
     }
 
