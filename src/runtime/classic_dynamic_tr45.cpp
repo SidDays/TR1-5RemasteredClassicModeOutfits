@@ -24,7 +24,10 @@ namespace {
 
 constexpr std::uint32_t kTr4ObjectInfoStride = 0xED0;
 constexpr std::int32_t kTr4MaxTexPages = 32;
-constexpr std::int32_t kTr4MaxOutfitPages = 4; // Up to 4x 256x256 RGBA32 pages (strictly < 32 total)
+constexpr std::int32_t kTr4MaxOutfitPages = 8; // Up to 8x 256x256 BGRA32 pages (clamped to 32 - origNumTexPages)
+constexpr std::size_t kSkinJointTable1Bytes = 0xA8;  // 14 joints * 12 bytes
+constexpr std::size_t kSkinJointTable2Bytes = 0x1E0; // 14 joints * 24 bytes (0x150) + hair root table (0x90)
+constexpr std::size_t kSkinJointTable3Bytes = 0x1E0; // 14 joints * 24 bytes (0x150) + hair root table (0x90)
 
 // Target moveable slots in TR4/TR5:
 constexpr std::uint32_t kSlotLara = 0;
@@ -95,9 +98,10 @@ struct Tr4MeshData {
 static_assert(sizeof(Tr4MeshData) == 0x50, "Tr4MeshData must be 80 bytes");
 #pragma pack(pop)
 
-using FnDrawLaraTrm = std::uint64_t (*)(std::uint64_t a1, std::uint64_t a2, std::uint64_t a3, std::uint64_t a4);
+using FnDrawLaraHookTarget = std::uint64_t (*)(std::uint64_t a1, std::uint64_t a2, std::uint64_t a3, std::uint64_t a4);
 using FnUploadClassicTextures = void (*)(void** pagePtrs, std::int32_t numPages, void* paletteNull, std::int32_t bpp);
 using FnAdjustObjectTextureUVs = void (*)(std::int32_t count);
+using FnInitSkinJoints = void (*)();
 
 struct SavedTr4Slot {
     std::uint32_t objectId = 0;
@@ -133,8 +137,17 @@ struct Tr45DllSlot {
     std::uintptr_t* laraMeshPtrs = nullptr;       // g_lara.mesh_ptrs[15]
     std::uint8_t* objectsBase = nullptr;          // g_objects (stride 0xED0)
 
-    FnDrawLaraTrm origDrawLaraTrm = nullptr;
+    FnDrawLaraHookTarget origDrawLaraHookTarget = nullptr;
     FnAdjustObjectTextureUVs origAdjustUVs = nullptr;
+    FnInitSkinJoints initSkinJointsFn = nullptr;
+    std::uint8_t* skinJointTable1 = nullptr;
+    std::uint8_t* skinJointTable2 = nullptr;
+    std::uint8_t* skinJointTable3 = nullptr;
+    std::vector<std::uint8_t> origSkinJointTable1;
+    std::vector<std::uint8_t> origSkinJointTable2;
+    std::vector<std::uint8_t> origSkinJointTable3;
+    std::vector<Tr4ObjectTexture**> waterfallTexPtrs;
+    std::vector<std::ptrdiff_t> origWaterfallTexIndices;
 
     // Updated by AdjustObjectTextureUVs hook on every level load
     std::atomic<bool> uvHookFired{false};
@@ -157,6 +170,9 @@ struct Tr45DllSlot {
     std::unique_ptr<OutfitMeshBundle> activeBundle;
     std::vector<std::unique_ptr<OutfitMeshBundle>> retiredBundles;
     std::unordered_map<std::uint32_t, std::vector<std::uintptr_t>> activeSlotPtrs;
+    // Maps every mod-allocated Tr4MeshData* ever installed this level -> {objectId, slotIdx}
+    // so stale pointers restored by Photo Mode / blinking / Sunglasses never dangle past origObjTexPtr.
+    std::unordered_map<std::uintptr_t, std::pair<std::uint32_t, std::uint16_t>> allModMeshToSlot;
 };
 
 constexpr std::size_t kMaxSlots = 4;
@@ -349,9 +365,10 @@ std::uint32_t SampleDonorPixelRgba(const tr::LevelFile& donor, std::uint16_t til
             const std::uint8_t b = static_cast<std::uint8_t>((c & 0x1Fu) * 255u / 31u);
             const bool opaque = forceOpaque || ((c & 0x8000u) != 0);
             const std::uint8_t a = opaque ? 0xFFu : 0x00u;
-            return static_cast<std::uint32_t>(r) |
+            // TR4/TR5 32-bit texture pages are BGRA (D3DFMT_A8R8G8B8: B, G, R, A in memory).
+            return static_cast<std::uint32_t>(b) |
                    (static_cast<std::uint32_t>(g) << 8) |
-                   (static_cast<std::uint32_t>(b) << 16) |
+                   (static_cast<std::uint32_t>(r) << 16) |
                    (static_cast<std::uint32_t>(a) << 24);
         }
         return 0xFF000000u;
@@ -367,9 +384,9 @@ std::uint32_t SampleDonorPixelRgba(const tr::LevelFile& donor, std::uint16_t til
         const std::uint8_t r = static_cast<std::uint8_t>(std::min<int>(donor.tr1Palette[palIdx * 3 + 0] * 4, 255));
         const std::uint8_t g = static_cast<std::uint8_t>(std::min<int>(donor.tr1Palette[palIdx * 3 + 1] * 4, 255));
         const std::uint8_t b = static_cast<std::uint8_t>(std::min<int>(donor.tr1Palette[palIdx * 3 + 2] * 4, 255));
-        return static_cast<std::uint32_t>(r) |
+        return static_cast<std::uint32_t>(b) |
                (static_cast<std::uint32_t>(g) << 8) |
-               (static_cast<std::uint32_t>(b) << 16) |
+               (static_cast<std::uint32_t>(r) << 16) |
                0xFF000000u;
     }
     return 0xFF000000u;
@@ -447,12 +464,12 @@ public:
     std::uint16_t AddSolidSwatch(std::uint8_t r, std::uint8_t g, std::uint8_t b,
                                  std::int32_t basePageIdx,
                                  std::vector<Tr4ObjectTexture>& outObjTextures) {
-        const std::uint32_t rgba =
-            static_cast<std::uint32_t>(r) |
+        const std::uint32_t bgra =
+            static_cast<std::uint32_t>(b) |
             (static_cast<std::uint32_t>(g) << 8) |
-            (static_cast<std::uint32_t>(b) << 16) |
+            (static_cast<std::uint32_t>(r) << 16) |
             0xFF000000u;
-        if (auto it = solidCache_.find(rgba); it != solidCache_.end()) {
+        if (auto it = solidCache_.find(bgra); it != solidCache_.end()) {
             return it->second;
         }
         int pg = 0, dx = 0, dy = 0;
@@ -461,7 +478,7 @@ public:
         }
         for (int yy = -1; yy <= 2; ++yy) {
             for (int xx = -1; xx <= 2; ++xx) {
-                SetPixel(pg, dx + xx, dy + yy, rgba);
+                SetPixel(pg, dx + xx, dy + yy, bgra);
             }
         }
         Tr4ObjectTexture ot{};
@@ -475,7 +492,7 @@ public:
         std::memset(ot.uvFrac, 0x7F, 8);
         const auto idx = static_cast<std::uint16_t>(outObjTextures.size());
         outObjTextures.push_back(ot);
-        solidCache_[rgba] = idx;
+        solidCache_[bgra] = idx;
         return idx;
     }
 
@@ -503,12 +520,14 @@ private:
 std::uint16_t RemapDonorObjectTexture(
     const tr::LevelFile& donor,
     std::uint16_t donorTexIdx,
+    bool isTriangle,
     MultiPageAtlas32& atlas,
     std::int32_t basePageIdx,
     std::vector<Tr4ObjectTexture>& outObjTextures,
-    std::unordered_map<std::uint16_t, std::uint16_t>& cache,
+    std::unordered_map<std::uint32_t, std::uint16_t>& cache,
     int& outDropped) {
-    if (auto it = cache.find(donorTexIdx); it != cache.end()) {
+    const std::uint32_t cacheKey = (static_cast<std::uint32_t>(donorTexIdx) << 1) | (isTriangle ? 1u : 0u);
+    if (auto it = cache.find(cacheKey); it != cache.end()) {
         return it->second;
     }
     if (donorTexIdx >= donor.objectTextures.size()) {
@@ -517,11 +536,13 @@ std::uint16_t RemapDonorObjectTexture(
 
     const tr::ObjectTexture& src = donor.objectTextures[donorTexIdx];
     const std::uint16_t srcTile = static_cast<std::uint16_t>(src.tileAndFlag & 0x7FFFu);
-    const std::uint16_t triBit = static_cast<std::uint16_t>(src.tileAndFlag & 0x8000u);
+    const bool triFlag = isTriangle || ((src.tileAndFlag & 0x8000u) != 0) ||
+                         (src.vertices[12] == 0 && src.vertices[13] == 0 && src.vertices[14] == 0 && src.vertices[15] == 0);
+    const std::uint16_t triBit = triFlag ? 0x8000u : 0u;
     const bool forceOpaque = (src.attribute == 0);
 
     int minX = 255, minY = 255, maxX = 0, maxY = 0;
-    const int nVerts = (triBit != 0) ? 3 : 4;
+    const int nVerts = triFlag ? 3 : 4;
     int ux[4] = {}, uy[4] = {};
     for (int i = 0; i < 4; ++i) {
         ux[i] = src.vertices[i * 4 + 1];
@@ -552,15 +573,19 @@ std::uint16_t RemapDonorObjectTexture(
     dst.attribute = src.attribute;
     dst.tileAndFlags = static_cast<std::uint16_t>(((basePageIdx + pg) & 0x7FFFu) | triBit);
     dst.newFlags = (donorTexIdx < donor.objectTextureNewFlags.size()) ? donor.objectTextureNewFlags[donorTexIdx] : 0u;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < nVerts; ++i) {
         dst.uv[i * 2 + 0] = static_cast<std::uint8_t>(std::clamp(dstX + (ux[i] - minX), 0, 255));
         dst.uv[i * 2 + 1] = static_cast<std::uint8_t>(std::clamp(dstY + (uy[i] - minY), 0, 255));
+    }
+    if (nVerts == 3) {
+        dst.uv[6] = 0;
+        dst.uv[7] = 0;
     }
     std::memset(dst.uvFrac, 0x7F, 8);
 
     const auto newIdx = static_cast<std::uint16_t>(outObjTextures.size());
     outObjTextures.push_back(dst);
-    cache[donorTexIdx] = newIdx;
+    cache[cacheKey] = newIdx;
     return newIdx;
 }
 
@@ -602,7 +627,7 @@ Tr4MeshData* ConvertDonorMesh(
     MultiPageAtlas32& atlas,
     std::int32_t basePageIdx,
     std::vector<Tr4ObjectTexture>& extObjTex,
-    std::unordered_map<std::uint16_t, std::uint16_t>& texCache,
+    std::unordered_map<std::uint32_t, std::uint16_t>& texCache,
     OutfitMeshBundle& bundle,
     int& outDropped) {
     std::uint32_t meshBytes = 0;
@@ -682,6 +707,20 @@ Tr4MeshData* ConvertDonorMesh(
                     verts[i].nx = nx / len;
                     verts[i].ny = ny / len;
                     verts[i].nz = nz / len;
+                } else {
+                    // Some legacy meshes (e.g. TR1 GYM.PHD neck base vertices) have (0,0,0) normals,
+                    // which TR4/TR5 dynamic lighting shades pitch-black. Approximate an outward normal.
+                    const float dx = static_cast<float>(verts[i].x) - static_cast<float>(m->centerX);
+                    const float dy = static_cast<float>(verts[i].y) - static_cast<float>(m->centerY);
+                    const float dz = static_cast<float>(verts[i].z) - static_cast<float>(m->centerZ);
+                    const float dlen = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (dlen > 1e-4f) {
+                        verts[i].nx = dx / dlen;
+                        verts[i].ny = dy / dlen;
+                        verts[i].nz = dz / dlen;
+                    } else {
+                        verts[i].ny = -1.0f;
+                    }
                 }
             }
         }
@@ -710,9 +749,12 @@ Tr4MeshData* ConvertDonorMesh(
         q.v[1] = readU16();
         q.v[2] = readU16();
         q.v[3] = readU16();
-        const std::uint16_t srcTex = readU16();
+        const std::uint16_t srcTexRaw = readU16();
         q.effects = isTr45 ? readU16() : 0u;
-        q.texIdx = RemapDonorObjectTexture(donor, srcTex, atlas, basePageIdx, extObjTex, texCache, outDropped);
+        const std::uint16_t srcTex = static_cast<std::uint16_t>(srcTexRaw & 0x7FFFu);
+        const std::uint16_t dblSide = static_cast<std::uint16_t>(srcTexRaw & 0x8000u);
+        q.texIdx = static_cast<std::uint16_t>(
+            RemapDonorObjectTexture(donor, srcTex, false, atlas, basePageIdx, extObjTex, texCache, outDropped) | dblSide);
         if ((q.effects & 2u) != 0) m->flags |= 1u;
         quads.push_back(q);
     }
@@ -724,9 +766,12 @@ Tr4MeshData* ConvertDonorMesh(
         t.v[0] = readU16();
         t.v[1] = readU16();
         t.v[2] = readU16();
-        const std::uint16_t srcTex = readU16();
+        const std::uint16_t srcTexRaw = readU16();
         t.effects = isTr45 ? readU16() : 0u;
-        t.texIdx = RemapDonorObjectTexture(donor, srcTex, atlas, basePageIdx, extObjTex, texCache, outDropped);
+        const std::uint16_t srcTex = static_cast<std::uint16_t>(srcTexRaw & 0x7FFFu);
+        const std::uint16_t dblSide = static_cast<std::uint16_t>(srcTexRaw & 0x8000u);
+        t.texIdx = static_cast<std::uint16_t>(
+            RemapDonorObjectTexture(donor, srcTex, true, atlas, basePageIdx, extObjTex, texCache, outDropped) | dblSide);
         if ((t.effects & 2u) != 0) m->flags |= 1u;
         tris.push_back(t);
     }
@@ -799,6 +844,7 @@ void SnapshotLevelIfNeeded(Tr45DllSlot& slot) {
     slot.activeBundle.reset();
     slot.retiredBundles.clear();
     slot.activeSlotPtrs.clear();
+    slot.allModMeshToSlot.clear();
     slot.origSlots.clear();
     slot.appliedOutfitId = "default";
     slot.lastSeenContextOutfitId = -1;
@@ -816,10 +862,12 @@ void SnapshotLevelIfNeeded(Tr45DllSlot& slot) {
     }
 
     std::uintptr_t* curMeshPtrs = *slot.meshPtrsPtrPtr;
+    // Order matters: kSlotLaraSkin MUST come before kSlotLara so RemapLaraMeshPtrs
+    // always restores Lara's real skin meshes instead of slot 0 dummy meshes!
     const std::uint32_t kSlotsToSnapshot[] = {
-        kSlotLara, kSlotLaraSkin, kSlotLaraSkinJoints, kSlotLaraScream,
+        kSlotLaraSkin, kSlotLaraSkinJoints, kSlotLaraScream,
         kSlotLaraHolsters, kSlotLaraHolstersPistols, kSlotLaraHolstersUzis, kSlotLaraHolstersSixshooter,
-        kSlotHair,
+        kSlotHair, kSlotLara,
     };
     for (std::uint32_t oid : kSlotsToSnapshot) {
         std::int16_t nMeshes = 0, meshIdx = 0;
@@ -834,10 +882,35 @@ void SnapshotLevelIfNeeded(Tr45DllSlot& slot) {
         saved.origMeshes.resize(saved.numMeshes);
         saved.origMeshPtrs.resize(saved.numMeshes);
         for (std::uint16_t i = 0; i < saved.numMeshes; ++i) {
-            saved.origMeshes[i] = curMeshes[saved.startMesh + i];
-            saved.origMeshPtrs[i] = curMeshPtrs[saved.startMesh + i];
+            // TR4/TR5 g_meshes[] and g_mesh_ptrs[] store mesh pairs with stride 2 per limb.
+            const std::size_t idx = static_cast<std::size_t>(saved.startMesh) + static_cast<std::size_t>(i) * 2u;
+            saved.origMeshes[i] = curMeshes[idx];
+            saved.origMeshPtrs[i] = curMeshPtrs[idx];
         }
         slot.origSlots.push_back(std::move(saved));
+    }
+
+    if (slot.skinJointTable1 != nullptr) {
+        slot.origSkinJointTable1.assign(slot.skinJointTable1, slot.skinJointTable1 + kSkinJointTable1Bytes);
+    }
+    if (slot.skinJointTable2 != nullptr) {
+        slot.origSkinJointTable2.assign(slot.skinJointTable2, slot.skinJointTable2 + kSkinJointTable2Bytes);
+    }
+    if (slot.skinJointTable3 != nullptr) {
+        slot.origSkinJointTable3.assign(slot.skinJointTable3, slot.skinJointTable3 + kSkinJointTable3Bytes);
+    }
+
+    slot.origWaterfallTexIndices.assign(slot.waterfallTexPtrs.size(), -1);
+    if (slot.origObjTexPtr != nullptr && slot.origObjTexCount > 0) {
+        for (std::size_t wi = 0; wi < slot.waterfallTexPtrs.size(); ++wi) {
+            Tr4ObjectTexture* wf = *slot.waterfallTexPtrs[wi];
+            if (wf != nullptr) {
+                const std::ptrdiff_t idx = wf - slot.origObjTexPtr;
+                if (idx >= 0 && idx < slot.origObjTexCount) {
+                    slot.origWaterfallTexIndices[wi] = idx;
+                }
+            }
+        }
     }
 
     if (slot.contextPtr != nullptr && *slot.contextPtr != nullptr) {
@@ -867,39 +940,121 @@ void WriteSlotMesh(Tr45DllSlot& slot, std::uint32_t objectId, std::uint16_t limb
     if (saved == nullptr || limbIdx >= saved->numMeshes) return;
     std::uintptr_t* curMeshes = *slot.meshesPtrPtr;
     std::uintptr_t* curMeshPtrs = *slot.meshPtrsPtrPtr;
-    curMeshes[saved->startMesh + limbIdx] = newPtr;
-    curMeshPtrs[saved->startMesh + limbIdx] = newPtr;
+    const std::size_t idx = static_cast<std::size_t>(saved->startMesh) + static_cast<std::size_t>(limbIdx) * 2u;
+    curMeshes[idx] = newPtr;
+    curMeshPtrs[idx] = newPtr;
     auto& activeVec = slot.activeSlotPtrs[objectId];
     if (activeVec.size() != saved->numMeshes) {
         activeVec = saved->origMeshes;
     }
     activeVec[limbIdx] = newPtr;
+    if (objectId != kSlotHair) {
+        // Record every mod-allocated pointer so stale pointers from retired bundles
+        // (e.g. restored by Photo Mode / Sunglasses / blinking) can always be remapped.
+        // Prefer kSlotLaraSkin over kSlotLara when both share the same body mesh pointer.
+        auto it = slot.allModMeshToSlot.find(newPtr);
+        if (it == slot.allModMeshToSlot.end() || it->second.first == kSlotLara) {
+            slot.allModMeshToSlot[newPtr] = {objectId, limbIdx};
+        }
+    }
 }
 
 void RemapLaraMeshPtrs(Tr45DllSlot& slot, bool toActive) {
     if (slot.laraMeshPtrs == nullptr) return;
     for (int limb = 0; limb < 15; ++limb) {
         const std::uintptr_t cur = slot.laraMeshPtrs[limb];
-        bool mapped = false;
+
+        // First: if cur is ANY mod-allocated mesh pointer (from current OR a retired bundle),
+        // map it cleanly to either the native slot mesh (toActive=false) or the active outfit's mesh (toActive=true).
+        if (auto itMod = slot.allModMeshToSlot.find(cur); itMod != slot.allModMeshToSlot.end()) {
+            const std::uint32_t oid = itMod->second.first;
+            const std::uint16_t slotIdx = itMod->second.second;
+            if (!toActive) {
+                if (const SavedTr4Slot* saved = FindSavedSlot(slot, oid)) {
+                    if (slotIdx < saved->origMeshes.size()) {
+                        slot.laraMeshPtrs[limb] = saved->origMeshes[slotIdx];
+                        continue;
+                    }
+                }
+            } else {
+                if (auto itActive = slot.activeSlotPtrs.find(oid);
+                    itActive != slot.activeSlotPtrs.end() && slotIdx < itActive->second.size()) {
+                    slot.laraMeshPtrs[limb] = itActive->second[slotIdx];
+                    continue;
+                }
+            }
+        }
+
         for (const auto& saved : slot.origSlots) {
-            if (saved.objectId == kSlotHair || limb >= saved.numMeshes) continue;
+            if (saved.objectId == kSlotHair) continue;
             auto itActive = slot.activeSlotPtrs.find(saved.objectId);
-            if (itActive == slot.activeSlotPtrs.end() || limb >= static_cast<int>(itActive->second.size())) continue;
+            if (itActive == slot.activeSlotPtrs.end()) continue;
+
+            // TR4/TR5 LARA_HOLSTERS* (slots 13..16, nm=17) store left/right holster thighs at indices 4 and 8,
+            // while g_lara.mesh_ptrs[] stores left/right thighs at limbs 1 and 4!
+            std::uint16_t slotIdx = static_cast<std::uint16_t>(limb);
+            if (saved.objectId >= kSlotLaraHolsters && saved.objectId <= kSlotLaraHolstersSixshooter && saved.numMeshes >= 9) {
+                if (limb == 1) slotIdx = 4;
+                else if (limb == 4) slotIdx = 8;
+                else continue;
+            }
+            if (slotIdx >= saved.numMeshes || slotIdx >= itActive->second.size()) continue;
+
             if (toActive) {
-                if (cur == saved.origMeshes[limb] || cur == saved.origMeshPtrs[limb]) {
-                    slot.laraMeshPtrs[limb] = itActive->second[limb];
-                    mapped = true;
+                if (cur == saved.origMeshes[slotIdx] || cur == saved.origMeshPtrs[slotIdx]) {
+                    slot.laraMeshPtrs[limb] = itActive->second[slotIdx];
                     break;
                 }
             } else {
-                if (cur == itActive->second[limb]) {
-                    slot.laraMeshPtrs[limb] = saved.origMeshes[limb];
-                    mapped = true;
+                if (cur == itActive->second[slotIdx]) {
+                    slot.laraMeshPtrs[limb] = saved.origMeshes[slotIdx];
                     break;
                 }
             }
         }
-        (void)mapped;
+    }
+}
+
+// Per-frame safety guard: if Photo Mode / Sunglasses / Face / blinking restores a cached
+// g_lara.mesh_ptrs[] pointer from a retired bundle (or native slot), immediately snap it
+// to the currently active bundle (or back to native when on "default").
+void EnforceLaraMeshPtrs(Tr45DllSlot& slot) {
+    if (!slot.levelInitialized || slot.laraMeshPtrs == nullptr || slot.allModMeshToSlot.empty()) {
+        return;
+    }
+    const bool isDefault = (slot.appliedOutfitId == "default");
+    const bool isXray = (slot.appliedOutfitId == "xray" || slot.appliedOutfitId == "tr5_xray");
+    if (isXray) {
+        // X-Ray skeleton Lara is a special case: none of her 15 limb meshes may ever be swapped
+        // (no gun hands, no screaming face, no holstered pistol thighs). Lock all 15 limbs every frame.
+        if (auto itSkin = slot.activeSlotPtrs.find(kSlotLaraSkin);
+            itSkin != slot.activeSlotPtrs.end() && itSkin->second.size() >= 15) {
+            for (int limb = 0; limb < 15; ++limb) {
+                slot.laraMeshPtrs[limb] = itSkin->second[limb];
+            }
+        }
+        return;
+    }
+    for (int limb = 0; limb < 15; ++limb) {
+        const std::uintptr_t cur = slot.laraMeshPtrs[limb];
+        auto itMod = slot.allModMeshToSlot.find(cur);
+        if (itMod != slot.allModMeshToSlot.end()) {
+            const std::uint32_t oid = itMod->second.first;
+            const std::uint16_t slotIdx = itMod->second.second;
+            if (isDefault) {
+                if (const SavedTr4Slot* saved = FindSavedSlot(slot, oid)) {
+                    if (slotIdx < saved->origMeshes.size()) {
+                        slot.laraMeshPtrs[limb] = saved->origMeshes[slotIdx];
+                    }
+                }
+            } else {
+                if (auto itActive = slot.activeSlotPtrs.find(oid);
+                    itActive != slot.activeSlotPtrs.end() && slotIdx < itActive->second.size() &&
+                    cur != itActive->second[slotIdx]) {
+                    slot.laraMeshPtrs[limb] = itActive->second[slotIdx];
+                }
+            }
+        }
     }
 }
 
@@ -911,6 +1066,16 @@ void UploadPages(Tr45DllSlot& slot, std::int32_t totalPages) {
     uploadFn(slot.texPagePtrs, totalPages, nullptr, 32);
 }
 
+void RebaseWaterfallTexPtrs(Tr45DllSlot& slot, Tr4ObjectTexture* newBase) {
+    if (newBase == nullptr) return;
+    for (std::size_t wi = 0; wi < slot.waterfallTexPtrs.size() && wi < slot.origWaterfallTexIndices.size(); ++wi) {
+        const std::ptrdiff_t idx = slot.origWaterfallTexIndices[wi];
+        if (idx >= 0) {
+            *slot.waterfallTexPtrs[wi] = newBase + idx;
+        }
+    }
+}
+
 void RestoreDefaultOutfit(Tr45DllSlot& slot) {
     if (slot.appliedOutfitId == "default") return;
 
@@ -920,13 +1085,25 @@ void RestoreDefaultOutfit(Tr45DllSlot& slot) {
     std::uintptr_t* curMeshPtrs = *slot.meshPtrsPtrPtr;
     for (const auto& saved : slot.origSlots) {
         for (std::uint16_t i = 0; i < saved.numMeshes; ++i) {
-            curMeshes[saved.startMesh + i] = saved.origMeshes[i];
-            curMeshPtrs[saved.startMesh + i] = saved.origMeshPtrs[i];
+            const std::size_t idx = static_cast<std::size_t>(saved.startMesh) + static_cast<std::size_t>(i) * 2u;
+            curMeshes[idx] = saved.origMeshes[i];
+            curMeshPtrs[idx] = saved.origMeshPtrs[i];
         }
+    }
+
+    if (slot.skinJointTable1 != nullptr && slot.origSkinJointTable1.size() == kSkinJointTable1Bytes) {
+        std::memcpy(slot.skinJointTable1, slot.origSkinJointTable1.data(), kSkinJointTable1Bytes);
+    }
+    if (slot.skinJointTable2 != nullptr && slot.origSkinJointTable2.size() == kSkinJointTable2Bytes) {
+        std::memcpy(slot.skinJointTable2, slot.origSkinJointTable2.data(), kSkinJointTable2Bytes);
+    }
+    if (slot.skinJointTable3 != nullptr && slot.origSkinJointTable3.size() == kSkinJointTable3Bytes) {
+        std::memcpy(slot.skinJointTable3, slot.origSkinJointTable3.data(), kSkinJointTable3Bytes);
     }
 
     if (slot.origObjTexPtr != nullptr) {
         *slot.objectTexturesPtr = slot.origObjTexPtr;
+        RebaseWaterfallTexPtrs(slot, slot.origObjTexPtr);
     }
     for (std::int32_t i = 0; i < kTr4MaxTexPages && i < static_cast<std::int32_t>(slot.origTexPagePtrs.size()); ++i) {
         slot.texPagePtrs[i] = slot.origTexPagePtrs[i];
@@ -950,7 +1127,8 @@ void ApplyDonorOutfit(Tr45DllSlot& slot, const tr::OutfitResolution& res, const 
         return;
     }
 
-    const std::int32_t maxExtraPages = std::min<std::int32_t>(kTr4MaxOutfitPages, kTr4MaxTexPages - slot.origNumTexPages);
+    // GL_TEXTURE_2D_ARRAY depth is 32 with 1-indexed layers [1..31], so cap total pages at 31.
+    const std::int32_t maxExtraPages = std::min<std::int32_t>(kTr4MaxOutfitPages, (kTr4MaxTexPages - 1) - slot.origNumTexPages);
     if (maxExtraPages <= 0) {
         CMO_LOG_ERROR("[TR45] No free Classic texture page slots (origNumTexPages=%d)", slot.origNumTexPages);
         return;
@@ -960,7 +1138,7 @@ void ApplyDonorOutfit(Tr45DllSlot& slot, const tr::OutfitResolution& res, const 
     const std::uint32_t donorBodySlot =
         (res.donorBodySlotOverride != 0xFFFFFFFFu)
             ? res.donorBodySlotOverride
-            : (donorIsTr45 ? kSlotLaraSkin : 0u);
+            : (donorIsTr45 ? kSlotLaraSkin : (donor.version == tr::GameVersion::TR3 ? 315u : 0u));
     const tr::Moveable* donorSkin = tr::FindMoveable(donor, donorBodySlot);
     if (donorSkin == nullptr || donorSkin->numMeshes < 15) {
         CMO_LOG_ERROR("[TR45] Donor %s missing body slot %u", res.outfitId.c_str(), donorBodySlot);
@@ -971,7 +1149,7 @@ void ApplyDonorOutfit(Tr45DllSlot& slot, const tr::OutfitResolution& res, const 
     bundle->extendedObjTextures.assign(slot.origObjTexPtr, slot.origObjTexPtr + slot.origObjTexCount);
 
     MultiPageAtlas32 atlas(maxExtraPages);
-    std::unordered_map<std::uint16_t, std::uint16_t> texCache;
+    std::unordered_map<std::uint32_t, std::uint16_t> texCache;
     int droppedTex = 0;
 
     auto convertSlotMeshes = [&](std::uint32_t oid) -> std::vector<Tr4MeshData*> {
@@ -992,48 +1170,101 @@ void ApplyDonorOutfit(Tr45DllSlot& slot, const tr::OutfitResolution& res, const 
         return out;
     };
 
-    const auto bodyMeshes = convertSlotMeshes(donorBodySlot);
+    auto convertSingleLimb = [&](std::uint32_t oid, std::uint16_t limbIdx) -> Tr4MeshData* {
+        const tr::Moveable* mv = tr::FindMoveable(donor, oid);
+        if (mv == nullptr || limbIdx >= mv->numMeshes) return nullptr;
+        const std::uint32_t pIdx = mv->startingMesh + limbIdx;
+        if (pIdx >= donor.meshPointers.size()) return nullptr;
+        return ConvertDonorMesh(
+            donor, donor.meshPointers[pIdx], atlas, slot.origNumTexPages,
+            bundle->extendedObjTextures, texCache, *bundle, droppedTex);
+    };
+
+    auto bodyMeshes = convertSlotMeshes(donorBodySlot);
     if (bodyMeshes.size() < 15) {
         CMO_LOG_ERROR("[TR45] Donor %s body conversion incomplete", res.outfitId.c_str());
         return;
     }
-
-    std::vector<Tr4MeshData*> jointMeshes;
-    std::vector<Tr4MeshData*> screamMeshes;
-    std::vector<Tr4MeshData*> hairMeshes;
-    std::vector<Tr4MeshData*> holsterMeshes[4];
-
-    if (donorIsTr45) {
-        jointMeshes = convertSlotMeshes(kSlotLaraSkinJoints);
-        screamMeshes = convertSlotMeshes(kSlotLaraScream);
-        hairMeshes = convertSlotMeshes(kSlotHair);
-        holsterMeshes[0] = convertSlotMeshes(kSlotLaraHolsters);
-        holsterMeshes[1] = convertSlotMeshes(kSlotLaraHolstersPistols);
-        holsterMeshes[2] = convertSlotMeshes(kSlotLaraHolstersUzis);
-        holsterMeshes[3] = convertSlotMeshes(kSlotLaraHolstersSixshooter);
-    } else {
-        // Cross-game TR1/TR2/TR3 donor
-        const std::uint32_t uziSlot = (donor.version == tr::GameVersion::TR1) ? 3u : 5u;
-        const std::uint32_t pistolSlot = (donor.version == tr::GameVersion::TR1) ? 1u : 4u;
-        screamMeshes = convertSlotMeshes(uziSlot);
-        holsterMeshes[1] = convertSlotMeshes(pistolSlot);
-        if (donor.version == tr::GameVersion::TR2) {
-            hairMeshes = convertSlotMeshes(2u);
-        } else if (donor.version == tr::GameVersion::TR3) {
-            hairMeshes = convertSlotMeshes(11u);
+    // TR1 GYM.PHD slot 5 (LARA_EXTRA) has the gym body [0..13], while slot 0 (LARA) has Lara's real head [14].
+    if (res.outfitId == "tr1_gym") {
+        if (Tr4MeshData* realHead = convertSingleLimb(0u, 14)) {
+            bodyMeshes[14] = realHead;
+        }
+    }
+    // TR4 Young Lara w/ Backpack (ANG_RACE.TR4): slot 0 limb [7] is the 84-vert backpack torso!
+    if (res.outfitId == "young_backpack" && donorIsTr45) {
+        if (Tr4MeshData* backpackTorso = convertSingleLimb(0u, 7)) {
+            bodyMeshes[7] = backpackTorso;
         }
     }
 
-    // Finalize texture pages and upload
+    std::vector<Tr4MeshData*> jointMeshes;
+    std::vector<Tr4MeshData*> hairMeshes;
+    Tr4MeshData* screamHead = nullptr;
+    Tr4MeshData* holsterThighL[4] = {};
+    Tr4MeshData* holsterThighR[4] = {};
+    const bool isXray = (res.outfitId == "xray" || res.outfitId == "tr5_xray");
+
+    if (isXray) {
+        // X-Ray skeleton Lara (RICH2.TRC slot 405) has no skin joints, no ponytail, no screaming head,
+        // and no holster/weapon swaps — keep all secondary slots locked to the X-Ray base meshes.
+        screamHead = bodyMeshes[14];
+        for (int hi = 0; hi < 4; ++hi) {
+            holsterThighL[hi] = bodyMeshes[1];
+            holsterThighR[hi] = bodyMeshes[4];
+        }
+    } else if (donorIsTr45) {
+        jointMeshes = convertSlotMeshes(kSlotLaraSkinJoints);
+        hairMeshes = convertSlotMeshes(kSlotHair);
+        screamHead = convertSingleLimb(kSlotLaraScream, 14);
+        const std::uint32_t kDonorHolsters[4] = {
+            kSlotLaraHolsters, kSlotLaraHolstersPistols, kSlotLaraHolstersUzis, kSlotLaraHolstersSixshooter
+        };
+        for (int hi = 0; hi < 4; ++hi) {
+            // TR4/TR5 LARA_HOLSTERS* (nm=17) store left thigh at index 4 and right thigh at index 8!
+            holsterThighL[hi] = convertSingleLimb(kDonorHolsters[hi], 4);
+            holsterThighR[hi] = convertSingleLimb(kDonorHolsters[hi], 8);
+        }
+    } else {
+        // Cross-game TR1/TR2/TR3 donor: only convert the exact limbs used (head [14] + holster thighs [1, 4]).
+        // Slot IDs: PISTOLS_ANIM = 1 (TR1/TR3), 4 (TR2); UZI_ANIM = 3 (TR1), 5 (TR2/TR3).
+        const std::uint32_t pistolSlot = (donor.version == tr::GameVersion::TR2) ? 4u : 1u;
+        const std::uint32_t uziSlot = (donor.version == tr::GameVersion::TR1) ? 3u : 5u;
+        screamHead = convertSingleLimb(uziSlot, 14);
+        // Empty holsters (LARA_HOLSTERS) -> donor base thighs [1, 4]
+        holsterThighL[0] = bodyMeshes[1];
+        holsterThighR[0] = bodyMeshes[4];
+        if (res.outfitId == "tr1_gym") {
+            // TR1 GYM.PHD has no sweatpants holster meshes (slot 1 contains Classic shorts thighs);
+            // keep all holster slots on the sweatpants base thighs so they never clip/duplicate.
+            for (int hi = 1; hi < 4; ++hi) {
+                holsterThighL[hi] = bodyMeshes[1];
+                holsterThighR[hi] = bodyMeshes[4];
+            }
+        } else {
+            // Holstered pistols (LARA_HOLSTERS_PISTOLS) -> donor PISTOLS_ANIM thighs [1, 4]
+            holsterThighL[1] = convertSingleLimb(pistolSlot, 1);
+            holsterThighR[1] = convertSingleLimb(pistolSlot, 4);
+            // Holstered uzis (LARA_HOLSTERS_UZIS) -> donor UZI_ANIM thighs [1, 4] (fallback to pistol holsters)
+            holsterThighL[2] = convertSingleLimb(uziSlot, 1);
+            holsterThighR[2] = convertSingleLimb(uziSlot, 4);
+            if (holsterThighL[2] == nullptr) holsterThighL[2] = holsterThighL[1];
+            if (holsterThighR[2] == nullptr) holsterThighR[2] = holsterThighR[1];
+        }
+    }
+
+    // Finalize texture pages and upload.
+    // CRITICAL: Do NOT bump *slot.numTexPagesPtr! TR4/TR5 renders the sky from
+    // g_texture_page_ptrs[g_num_texture_pages - 1]. Keeping *numTexPagesPtr == origNumTexPages
+    // preserves the real sky page while UploadPages(origNumTexPages + addedPages) uploads our
+    // outfit pages to GPU slots [origNumTexPages .. origNumTexPages + addedPages - 1].
     bundle->texPages = atlas.TakePages();
     const std::int32_t addedPages = static_cast<std::int32_t>(bundle->texPages.size());
     for (std::int32_t i = 0; i < addedPages; ++i) {
         slot.texPagePtrs[slot.origNumTexPages + i] = bundle->texPages[i].data();
     }
-    if (slot.numTexPagesPtr != nullptr) {
-        *slot.numTexPagesPtr = slot.origNumTexPages + addedPages;
-    }
     *slot.objectTexturesPtr = bundle->extendedObjTextures.data();
+    RebaseWaterfallTexPtrs(slot, bundle->extendedObjTextures.data());
     UploadPages(slot, slot.origNumTexPages + addedPages);
 
     // First reset g_lara.mesh_ptrs back to original pointers so RemapLaraMeshPtrs matches cleanly
@@ -1065,43 +1296,99 @@ void ApplyDonorOutfit(Tr45DllSlot& slot, const tr::OutfitResolution& res, const 
 
     // 3. LARA_SCREAM (10): head mesh [14]
     if (const SavedTr4Slot* sSaved = FindSavedSlot(slot, kSlotLaraScream)) {
-        Tr4MeshData* headPtr =
-            (screamMeshes.size() > 14 && screamMeshes[14] != nullptr) ? screamMeshes[14] : bodyMeshes[14];
+        Tr4MeshData* headPtr = (screamHead != nullptr) ? screamHead : bodyMeshes[14];
         if (headPtr != nullptr && sSaved->numMeshes > 14) {
             WriteSlotMesh(slot, kSlotLaraScream, 14, reinterpret_cast<std::uintptr_t>(headPtr));
         }
     }
 
-    // 4. Holsters (13..16): thighs [1, 4]
+    // 4. Holsters (13..16): TR4/TR5 LARA_HOLSTERS* (nm=17) store left thigh at [4] and right thigh at [8]!
     const std::uint32_t kHolsterIds[4] = {
         kSlotLaraHolsters, kSlotLaraHolstersPistols, kSlotLaraHolstersUzis, kSlotLaraHolstersSixshooter
     };
     for (int hi = 0; hi < 4; ++hi) {
         const SavedTr4Slot* hSaved = FindSavedSlot(slot, kHolsterIds[hi]);
-        if (hSaved == nullptr) continue;
-        for (std::uint16_t thigh : {std::uint16_t{1}, std::uint16_t{4}}) {
-            if (thigh >= hSaved->numMeshes) continue;
-            Tr4MeshData* chosen = nullptr;
-            if (thigh < holsterMeshes[hi].size() && holsterMeshes[hi][thigh] != nullptr) {
-                chosen = holsterMeshes[hi][thigh];
-            } else if (!donorIsTr45 && hi == 0) {
-                chosen = bodyMeshes[thigh];
-            } else if (bodyMeshes[thigh] != nullptr) {
-                chosen = bodyMeshes[thigh];
-            }
-            if (chosen != nullptr) {
-                WriteSlotMesh(slot, kHolsterIds[hi], thigh, reinterpret_cast<std::uintptr_t>(chosen));
-            }
+        if (hSaved == nullptr || hSaved->numMeshes < 9) continue;
+        Tr4MeshData* chosenL = (holsterThighL[hi] != nullptr) ? holsterThighL[hi] : bodyMeshes[1];
+        Tr4MeshData* chosenR = (holsterThighR[hi] != nullptr) ? holsterThighR[hi] : bodyMeshes[4];
+        if (chosenL != nullptr) {
+            WriteSlotMesh(slot, kHolsterIds[hi], 4, reinterpret_cast<std::uintptr_t>(chosenL));
+        }
+        if (chosenR != nullptr) {
+            WriteSlotMesh(slot, kHolsterIds[hi], 8, reinterpret_cast<std::uintptr_t>(chosenR));
         }
     }
 
-    // 5. HAIR (30): 6 segments (or empty meshes when donor has no braid, e.g. TR1 / Subsuit!)
+    // 5. HAIR (30):
+    // - Hide braid for bun-haired TR1 outfits and helmeted Subsuit.
+    // - For TR4/TR5 donors with HAIR (slot 30), use the donor's own HAIR meshes so InitSkinJoints()
+    //   stitches HAIR[0] onto the donor head's exact ponytail hole (e.g. Camouflage beanie!).
+    // - For TR2/TR3 donors, keep the level's native TR4/TR5 braid meshes.
     if (const SavedTr4Slot* hSaved = FindSavedSlot(slot, kSlotHair)) {
+        const bool hideHair = (donor.version == tr::GameVersion::TR1) || (res.outfitId == "subsuit") || isXray;
         for (std::uint16_t i = 0; i < hSaved->numMeshes; ++i) {
-            if (i < hairMeshes.size() && hairMeshes[i] != nullptr) {
-                WriteSlotMesh(slot, kSlotHair, i, reinterpret_cast<std::uintptr_t>(hairMeshes[i]));
+            std::uintptr_t targetPtr = hSaved->origMeshes[i];
+            if (hideHair) {
+                targetPtr = emptyAddr;
+            } else if (donorIsTr45 && i < hairMeshes.size() && hairMeshes[i] != nullptr) {
+                targetPtr = reinterpret_cast<std::uintptr_t>(hairMeshes[i]);
+            }
+            WriteSlotMesh(slot, kSlotHair, i, targetPtr);
+        }
+    }
+
+    // Recompute TR4/TR5 skin-joint + hair vertex stitching tables when using a TR4/TR5 donor with joints!
+    if (donorIsTr45 && !jointMeshes.empty() && slot.initSkinJointsFn != nullptr) {
+        slot.initSkinJointsFn();
+        // InitSkinJoints() copies hardcoded hair-root head vertex indices into tbl3+0x150 and tbl3+0x198
+        // based on the *current level* (Russia levels 4..7 vs Young Lara vs normal adult), not the donor outfit!
+        // Override those 5-byte hair-root rings to match the donor outfit's actual head geometry.
+        if (slot.skinJointTable3 != nullptr) {
+            static constexpr std::uint8_t kAdultHair[5]  = {37, 38, 39, 40, 0xFF};
+            static constexpr std::uint8_t kRussiaHair[5] = {25, 26, 27, 28, 0xFF};
+            static constexpr std::uint8_t kYoungHairL[5] = {79, 77, 78, 76, 0xFF};
+            static constexpr std::uint8_t kYoungHairR[5] = {68, 71, 69, 70, 0xFF};
+            if (res.outfitId == "russia") {
+                std::memcpy(slot.skinJointTable3 + 0x150, kRussiaHair, 5);
+                std::memcpy(slot.skinJointTable3 + 0x198, kRussiaHair, 5);
+            } else if (res.outfitId == "young" || res.outfitId == "young_backpack") {
+                std::memcpy(slot.skinJointTable3 + 0x150, kYoungHairL, 5);
+                std::memcpy(slot.skinJointTable3 + 0x198, kYoungHairR, 5);
             } else {
-                WriteSlotMesh(slot, kSlotHair, i, emptyAddr);
+                std::memcpy(slot.skinJointTable3 + 0x150, kAdultHair, 5);
+                std::memcpy(slot.skinJointTable3 + 0x198, kAdultHair, 5);
+            }
+        }
+    } else if (!donorIsTr45 && bodyMeshes[14] != nullptr && bodyMeshes[14]->nVerts > 0 && bodyMeshes[14]->verts != nullptr) {
+        // For TR2/TR3 donors (which have a bun rather than a TR4/5 hair hole, and fewer head vertices),
+        // restore the original hair-root tables first, attach the hair root to the rearmost vertex on
+        // the back of Lara's head (her bun!), and clamp any remaining hair-root indices in-bounds.
+        if (slot.skinJointTable2 != nullptr && slot.origSkinJointTable2.size() == kSkinJointTable2Bytes) {
+            std::memcpy(slot.skinJointTable2, slot.origSkinJointTable2.data(), kSkinJointTable2Bytes);
+        }
+        if (slot.skinJointTable3 != nullptr && slot.origSkinJointTable3.size() == kSkinJointTable3Bytes) {
+            std::memcpy(slot.skinJointTable3, slot.origSkinJointTable3.data(), kSkinJointTable3Bytes);
+        }
+        std::uint8_t backVert = 0;
+        std::int16_t minZ = 32767;
+        for (std::uint16_t vi = 0; vi < bodyMeshes[14]->nVerts && vi < 254; ++vi) {
+            if (bodyMeshes[14]->verts[vi].z < minZ) {
+                minZ = bodyMeshes[14]->verts[vi].z;
+                backVert = static_cast<std::uint8_t>(vi);
+            }
+        }
+        if (slot.skinJointTable3 != nullptr) {
+            const std::uint8_t bunHair[5] = {backVert, backVert, backVert, backVert, 0xFF};
+            std::memcpy(slot.skinJointTable3 + 0x150, bunHair, 5);
+            std::memcpy(slot.skinJointTable3 + 0x198, bunHair, 5);
+        }
+        const auto maxValid = static_cast<std::uint8_t>(std::min<std::uint16_t>(bodyMeshes[14]->nVerts, 254));
+        for (std::uint8_t* tbl : {slot.skinJointTable2, slot.skinJointTable3}) {
+            if (tbl == nullptr) continue;
+            for (std::size_t off = 0x150; off < kSkinJointTable2Bytes; ++off) {
+                if (tbl[off] != 0xFFu && tbl[off] >= maxValid) {
+                    tbl[off] = backVert;
+                }
             }
         }
     }
@@ -1179,9 +1466,10 @@ std::uint64_t DrawLaraWrapper(std::uint64_t a1, std::uint64_t a2, std::uint64_t 
         const std::uint8_t* ctx = *slot.contextPtr;
         if ((ctx[0x9E4] & 1u) == 0) {
             PollAndApplyOutfit(slot);
+            EnforceLaraMeshPtrs(slot);
         }
     }
-    return slot.origDrawLaraTrm(a1, a2, a3, a4);
+    return slot.origDrawLaraHookTarget(a1, a2, a3, a4);
 }
 
 template <std::size_t SlotIdx>
@@ -1322,24 +1610,85 @@ void AttachClassicDynamicTr45ToGameDll(HMODULE gameDll, const char* dllLabel, co
         }
     }
 
-    // 6. DrawLaraTRM entry
-    std::uint8_t* drawLaraEntry = nullptr;
-    for (std::size_t i = 0x12; i + 22 <= textSize; ++i) {
+    // 5b. InitSkinJoints + g_skin_joint_table (optional but enables seamless cross-outfit TR4/TR5 joints!)
+    for (std::size_t i = 0; i + 23 <= textSize; ++i) {
         std::uint8_t* p = textStart + i;
-        if (p[0] == 0xF6 && p[1] == 0x80 && p[2] == 0xE4 && p[3] == 0x09 && p[4] == 0x00 && p[5] == 0x00 && p[6] == 0x01 &&
-            p[7] == 0x0F && p[8] == 0x84 &&
-            p[13] == 0x48 && p[14] == 0x8B && p[15] == 0x80 && p[16] == 0xF8 && p[17] == 0x04 && p[18] == 0x00 && p[19] == 0x00 &&
-            p[20] == 0x4C && p[21] == 0x8D) {
-            // Walk back up to 0x20 bytes to prologue: 40 56 41 55 48 83 EC 38
-            for (std::size_t back = 4; back <= 0x24 && back <= i; ++back) {
-                std::uint8_t* q = p - back;
-                if (q[0] == 0x40 && q[1] == 0x56 && q[2] == 0x41 && q[3] == 0x55 &&
-                    q[4] == 0x48 && q[5] == 0x83 && q[6] == 0xEC && q[7] == 0x38) {
-                    drawLaraEntry = q;
-                    break;
-                }
-            }
+        if (p[0] == 0x40 && p[1] == 0x53 && p[2] == 0x55 && p[3] == 0x56 && p[4] == 0x57 &&
+            p[5] == 0x41 && p[6] == 0x54 && p[7] == 0x41 && p[8] == 0x55 && p[9] == 0x41 && p[10] == 0x56 && p[11] == 0x41 && p[12] == 0x57 &&
+            p[13] == 0x48 && p[14] == 0x81 && p[15] == 0xEC && p[16] == 0xF8 && p[17] == 0x00 && p[18] == 0x00 && p[19] == 0x00 &&
+            p[20] == 0x45 && p[21] == 0x33 && p[22] == 0xF6) {
+            slot.initSkinJointsFn = reinterpret_cast<FnInitSkinJoints>(p);
             break;
+        }
+    }
+    for (std::size_t i = 0; i + 16 <= textSize; ++i) {
+        const std::uint8_t* p = textStart + i;
+        if (p[0] == 0x49 && p[1] == 0x8D && p[2] == 0xB5 &&
+            p[7] == 0x49 && p[8] == 0x03 && p[9] == 0xF6 &&
+            p[10] == 0x41 && p[11] == 0xBA && p[12] == 0xFF && p[13] == 0x00 && p[14] == 0x00 && p[15] == 0x00) {
+            std::uint32_t rva = 0;
+            std::memcpy(&rva, p + 3, 4);
+            slot.skinJointTable1 = reinterpret_cast<std::uint8_t*>(gameDll) + rva;
+            break;
+        }
+    }
+    for (std::size_t i = 0; i + 14 <= textSize; ++i) {
+        const std::uint8_t* p = textStart + i;
+        if (p[0] == 0x43 && p[1] == 0x80 && p[2] == 0xBC && p[3] == 0x28 &&
+            p[8] == 0xFF && p[9] == 0x74 && p[10] == 0x42 && p[11] == 0x49 && p[12] == 0x8B && p[13] == 0xCB) {
+            std::uint32_t rva = 0;
+            std::memcpy(&rva, p + 4, 4);
+            slot.skinJointTable2 = reinterpret_cast<std::uint8_t*>(gameDll) + rva;
+            break;
+        }
+    }
+    for (std::size_t i = 0; i + 16 <= textSize; ++i) {
+        const std::uint8_t* p = textStart + i;
+        if (p[0] == 0x44 && p[1] == 0x88 && p[2] == 0x8C && p[3] == 0x10 &&
+            p[8] == 0x44 && p[9] == 0x88 && p[10] == 0x9C && p[11] == 0x10) {
+            std::uint32_t rva3 = 0;
+            std::memcpy(&rva3, p + 4, 4);
+            slot.skinJointTable3 = reinterpret_cast<std::uint8_t*>(gameDll) + rva3;
+            break;
+        }
+    }
+    CMO_LOG_INFO("[TR45] SkinJoints in %s: initFn=%d tbl1=%d tbl2=%d tbl3=%d",
+                 dllLabel, slot.initSkinJointsFn != nullptr,
+                 slot.skinJointTable1 != nullptr, slot.skinJointTable2 != nullptr,
+                 slot.skinJointTable3 != nullptr);
+
+    // 5c. Waterfall animated texture pointers (optional, keeps waterfalls animated when g_object_textures is extended)
+    for (std::size_t i = 0; i + 20 <= textSize; ++i) {
+        const std::uint8_t* p = textStart + i;
+        if (p[0] == 0x81 && p[1] == 0xE1 && p[2] == 0xFF && p[3] == 0x7F && p[4] == 0x00 && p[5] == 0x00 &&
+            p[6] == 0x48 && p[7] == 0x6B && (p[8] == 0xC1 || p[8] == 0xD1) && p[9] == 0x16 &&
+            p[10] == 0x49 && p[11] == 0x03 && (p[12] == 0xC0 || p[12] == 0xD0) &&
+            p[13] == 0x48 && p[14] == 0x89 && (p[15] == 0x05 || p[15] == 0x15)) {
+            slot.waterfallTexPtrs.push_back(ResolveRipTarget<Tr4ObjectTexture**>(p + 20, p + 16));
+        }
+    }
+    CMO_LOG_INFO("[TR45] Found %zu waterfall texture pointers in %s", slot.waterfallTexPtrs.size(), dllLabel);
+
+    // 6. Classic DrawLara per-frame hook sites: `lea rcx, [reg + 0x1840]; call rel32`
+    // Pattern: [48|49] 8D [88..8F] 40 18 00 00 E8 [rel32]
+    // All hits call the same Lara matrix/draw prep helper right before Classic DrawLara reads g_lara.mesh_ptrs[0..14].
+    std::vector<std::uint8_t*> drawCallSites;
+    std::uint8_t* drawTargetFn = nullptr;
+    for (std::size_t i = 0; i + 12 <= textSize; ++i) {
+        std::uint8_t* p = textStart + i;
+        if ((p[0] == 0x48 || p[0] == 0x49) && p[1] == 0x8D &&
+            (p[2] >= 0x88 && p[2] <= 0x8F) &&
+            p[3] == 0x40 && p[4] == 0x18 && p[5] == 0x00 && p[6] == 0x00 &&
+            p[7] == 0xE8) {
+            std::int32_t disp = 0;
+            std::memcpy(&disp, p + 8, 4);
+            std::uint8_t* tgt = p + 12 + disp;
+            if (drawTargetFn == nullptr) {
+                drawTargetFn = tgt;
+            }
+            if (tgt == drawTargetFn) {
+                drawCallSites.push_back(p + 7);
+            }
         }
     }
 
@@ -1353,15 +1702,16 @@ void AttachClassicDynamicTr45ToGameDll(HMODULE gameDll, const char* dllLabel, co
         slot.meshPtrsPtrPtr != nullptr &&
         slot.laraMeshPtrs != nullptr &&
         slot.objectsBase != nullptr &&
-        drawLaraEntry != nullptr;
+        drawTargetFn != nullptr &&
+        !drawCallSites.empty();
 
     if (!allFound) {
-        CMO_LOG_ERROR("[TR45] AOB scan incomplete in %s (ctx=%d tp=%d ntp=%d ot=%d meshes=%d mb=%d mp=%d lmp=%d obj=%d draw=%d)",
+        CMO_LOG_ERROR("[TR45] AOB scan incomplete in %s (ctx=%d tp=%d ntp=%d ot=%d meshes=%d mb=%d mp=%d lmp=%d obj=%d draw=%zu)",
                       dllLabel,
                       slot.contextPtr != nullptr, slot.texPagePtrs != nullptr, slot.numTexPagesPtr != nullptr,
                       slot.objectTexturesPtr != nullptr, slot.meshesPtrPtr != nullptr, slot.meshBasePtr != nullptr,
                       slot.meshPtrsPtrPtr != nullptr, slot.laraMeshPtrs != nullptr, slot.objectsBase != nullptr,
-                      drawLaraEntry != nullptr);
+                      drawCallSites.size());
         return;
     }
 
@@ -1376,27 +1726,21 @@ void AttachClassicDynamicTr45ToGameDll(HMODULE gameDll, const char* dllLabel, co
         }
     }
 
-    slot.origDrawLaraTrm = reinterpret_cast<FnDrawLaraTrm>(drawLaraEntry);
+    slot.origDrawLaraHookTarget = reinterpret_cast<FnDrawLaraHookTarget>(drawTargetFn);
     int callCount = 0;
-    for (std::size_t i = 0; i + 5 <= textSize; ++i) {
-        if (textStart[i] == 0xE8) {
-            std::int32_t disp = 0;
-            std::memcpy(&disp, textStart + i + 1, 4);
-            if (textStart + i + 5 + disp == drawLaraEntry) {
-                if (PatchCallRel32(textStart + i, reinterpret_cast<void*>(kDrawWrappers[slotIdx]))) {
-                    ++callCount;
-                }
-            }
+    for (std::uint8_t* callSite : drawCallSites) {
+        if (PatchCallRel32(callSite, reinterpret_cast<void*>(kDrawWrappers[slotIdx]))) {
+            ++callCount;
         }
     }
 
     if (callCount == 0) {
-        CMO_LOG_ERROR("[TR45] Failed to hook any DrawLaraTRM call sites in %s", dllLabel);
+        CMO_LOG_ERROR("[TR45] Failed to hook any Classic DrawLara call sites in %s", dllLabel);
         return;
     }
 
     slot.active = true;
-    CMO_LOG_INFO("[TR45] Attached dynamic Classic outfit loader to %s (%d DrawLara call sites hooked)", dllLabel, callCount);
+    CMO_LOG_INFO("[TR45] Attached dynamic Classic outfit loader to %s (%d Classic DrawLara call sites hooked)", dllLabel, callCount);
 }
 
 void NotifyClassicDynamicTr45LevelLoaded() {

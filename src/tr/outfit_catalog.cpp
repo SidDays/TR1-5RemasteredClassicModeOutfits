@@ -56,6 +56,9 @@ const std::unordered_map<std::string, BuiltinDonor>& GetBuiltinDonors() {
         {"tr5_subsuit",        {GameVersion::TR5, L"5\\DATA\\JOBY4.TRC"}},
         {"vci",                {GameVersion::TR5, L"5\\DATA\\RICH1.TRC"}},
         {"tr5_vci",            {GameVersion::TR5, L"5\\DATA\\RICH1.TRC"}},
+        {"vci_fmv",            {GameVersion::TR5, L"5\\DATA\\RICH1.TRC"}}, // Fallback Catsuit 2 -> Catsuit 1 (unless custom vci_fmv exists)
+        {"xray",               {GameVersion::TR5, L"5\\DATA\\RICH2.TRC", 25u}}, // X-Ray skeleton Lara in Escape With the Iris!
+        {"tr5_xray",           {GameVersion::TR5, L"5\\DATA\\RICH2.TRC", 25u}},
     };
     return kMap;
 }
