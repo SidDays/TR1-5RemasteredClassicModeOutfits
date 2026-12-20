@@ -121,6 +121,58 @@ bool ResolveOutfitDonor(
     return false;
 }
 
+bool ResolveOutfitDonorAnyGame(
+    const std::wstring& gameDir,
+    const std::wstring& customAssetsDir,
+    bool autoExtractFromGameFiles,
+    GameVersion targetGame,
+    const std::string& outfitIdOrTrm,
+    OutfitResolution& outResolution) {
+    outResolution = OutfitResolution{};
+    std::string id = NormalizeOutfitId(outfitIdOrTrm);
+    if (targetGame == GameVersion::TR3 && id == "tr2_classic") {
+        id = "tr3_classic";
+    }
+    if (id.empty()) {
+        return false;
+    }
+
+    outResolution.outfitId = id;
+
+    // 1. Check CustomAssetsDir first (supports both .phd and .tr2 regardless of target game).
+    if (!customAssetsDir.empty()) {
+        fs::path customBase(customAssetsDir);
+        if (customBase.is_relative()) {
+            customBase = fs::path(gameDir) / customBase;
+        }
+        const std::wstring wideId = Utf8ToWide(id);
+        for (const wchar_t* ext : {L".tr2", L".phd"}) {
+            const fs::path candidate = customBase / (wideId + ext);
+            if (fs::is_regular_file(candidate)) {
+                outResolution.donorFilePath = candidate.wstring();
+                outResolution.isCustomAsset = true;
+                return true;
+            }
+        }
+    }
+
+    // 2. Auto-extract from ANY of the player's own game files (TR1, TR2, or TR3).
+    if (autoExtractFromGameFiles) {
+        const auto& builtins = GetBuiltinDonors();
+        auto it = builtins.find(id);
+        if (it != builtins.end()) {
+            const fs::path donorPath = fs::path(gameDir) / it->second.relPath;
+            if (fs::is_regular_file(donorPath)) {
+                outResolution.donorFilePath = donorPath.wstring();
+                outResolution.isCustomAsset = false;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 std::vector<OutfitResolution> GetAvailableOutfitsForGame(
     const std::wstring& gameDir,
     const std::wstring& customAssetsDir,

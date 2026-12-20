@@ -36,6 +36,7 @@ add_library(hid SHARED
     src/hooks/file_hooks.cpp
     src/runtime/live_swap.cpp
     src/runtime/hybrid_trm.cpp
+    src/runtime/classic_dynamic.cpp
 )
 
 target_include_directories(hid PRIVATE

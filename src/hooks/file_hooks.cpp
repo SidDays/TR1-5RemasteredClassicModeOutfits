@@ -54,6 +54,7 @@ std::unordered_map<HANDLE, VirtualFile> g_virtualFiles;
 std::unordered_map<HANDLE, TrackedHandle> g_trackedHandles;
 std::unordered_set<HMODULE> g_hookedModules;
 LevelInterceptCallback g_levelCallback;
+LevelOpenedCallback g_levelOpenedCallback;
 OutfitObservedCallback g_outfitCallback;
 GameDllLoadedCallback g_gameDllCallback;
 std::string g_lastObservedOutfitTrm;
@@ -199,9 +200,14 @@ HANDLE WINAPI Hook_CreateFileW(
                      relPath.c_str(), gotSize ? fileSize.QuadPart : -1LL);
 
         LevelInterceptCallback cbCopy;
+        LevelOpenedCallback openedCbCopy;
         {
             std::lock_guard<std::mutex> lock(g_stateMutex);
             cbCopy = g_levelCallback;
+            openedCbCopy = g_levelOpenedCallback;
+        }
+        if (openedCbCopy) {
+            openedCbCopy(relPath);
         }
 
         bool servedVirtual = false;
@@ -472,6 +478,11 @@ bool InstallFileHooks(const std::wstring& gameDir) {
 void SetLevelInterceptCallback(LevelInterceptCallback cb) {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     g_levelCallback = std::move(cb);
+}
+
+void SetLevelOpenedCallback(LevelOpenedCallback cb) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    g_levelOpenedCallback = std::move(cb);
 }
 
 void SetOutfitObservedCallback(OutfitObservedCallback cb) {

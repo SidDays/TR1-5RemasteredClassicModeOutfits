@@ -27,6 +27,16 @@ bool ResolveOutfitDonor(
     const std::string& outfitIdOrTrm,
     OutfitResolution& outResolution);
 
+// Resolves a donor classic level file for the requested outfit ID across ANY game (TR1, TR2, or TR3),
+// enabling cross-game classic outfits in classic_dynamic mode.
+bool ResolveOutfitDonorAnyGame(
+    const std::wstring& gameDir,
+    const std::wstring& customAssetsDir,
+    bool autoExtractFromGameFiles,
+    GameVersion targetGame,
+    const std::string& outfitIdOrTrm,
+    OutfitResolution& outResolution);
+
 // Returns all available classic outfits (custom + built-in) for the specified game version,
 // used to pre-splice outfits into a level for instant live mid-level swapping.
 std::vector<OutfitResolution> GetAvailableOutfitsForGame(

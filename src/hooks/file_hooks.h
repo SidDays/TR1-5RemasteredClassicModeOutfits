@@ -19,8 +19,12 @@ using LevelInterceptCallback = std::function<bool(
 // Installs Win32 file-I/O and LoadLibrary IAT hooks on tomb123.exe (and any loaded tomb1/2/3.dll).
 bool InstallFileHooks(const std::wstring& gameDir);
 
-// Registers a callback for in-memory level buffer interception (used in Phase 4+).
+// Registers a callback for in-memory level buffer interception (used in classic_splice mode).
 void SetLevelInterceptCallback(LevelInterceptCallback cb);
+
+// Registers a lightweight notification invoked whenever a classic .PHD/.TR2 level file is opened (zero disk I/O).
+using LevelOpenedCallback = std::function<void(const std::string& relativePath)>;
+void SetLevelOpenedCallback(LevelOpenedCallback cb);
 
 // Registers a callback invoked immediately whenever tomb123.exe opens an OUTFIT_*.TRM file.
 using OutfitObservedCallback = std::function<void(const std::string& outfitTrmName)>;

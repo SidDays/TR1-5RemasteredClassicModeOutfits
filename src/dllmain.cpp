@@ -3,6 +3,7 @@
 #include "core/version.h"
 #include "hooks/file_hooks.h"
 #include "proxy/hid_proxy.h"
+#include "runtime/classic_dynamic.h"
 #include "runtime/hybrid_trm.h"
 #include "runtime/live_swap.h"
 #include "tr/level.h"
@@ -92,17 +93,35 @@ DWORD WINAPI ModInitThread(LPVOID) {
                  fp.exeName.c_str(), fp.timeDateStamp, fp.sizeOfImage);
     CMO_LOG_INFO("Host SHA-256: %s", fp.sha256.empty() ? "<unavailable>" : fp.sha256.c_str());
 
-    const bool useHybridTrm = (cfg.mode != "classic_splice");
+    const bool useClassicDynamic = (cfg.mode == "classic_dynamic");
+    const bool useHybridTrm = (!useClassicDynamic && cfg.mode != "classic_splice");
 
-    cmo::hooks::SetGameDllLoadedCallback([cfg, useHybridTrm](HMODULE mod, const std::string& dllName) {
-        cmo::runtime::HybridPatchOptions opts;
-        opts.enableHybridTrmLara = useHybridTrm;
-        opts.useClassicLighting = (cfg.lightingMode != "remastered");
-        opts.enableOutfitMenuInClassic = cfg.enableOutfitMenuInClassic;
-        cmo::runtime::ApplyHybridPatchesToGameDll(mod, dllName.c_str(), opts);
+    cmo::hooks::SetGameDllLoadedCallback([gameDir, cfg, useClassicDynamic, useHybridTrm](HMODULE mod, const std::string& dllName) {
+        if (useClassicDynamic) {
+            cmo::runtime::ClassicDynamicOptions dynOpts;
+            dynOpts.gameDir = gameDir;
+            dynOpts.customAssetsDir = cfg.customAssetsDir;
+            dynOpts.autoExtractFromGameFiles = cfg.autoExtractFromGameFiles;
+            dynOpts.enableOutfitMenuInClassic = cfg.enableOutfitMenuInClassic;
+            dynOpts.forceOutfit = cfg.forceOutfit;
+            cmo::runtime::AttachClassicDynamicToGameDll(mod, dllName.c_str(), dynOpts);
+        } else {
+            cmo::runtime::HybridPatchOptions opts;
+            opts.enableHybridTrmLara = useHybridTrm;
+            opts.useClassicLighting = (cfg.lightingMode != "remastered");
+            opts.enableOutfitMenuInClassic = cfg.enableOutfitMenuInClassic;
+            cmo::runtime::ApplyHybridPatchesToGameDll(mod, dllName.c_str(), opts);
+        }
     });
 
-    if (!useHybridTrm) {
+    if (useClassicDynamic) {
+        cmo::hooks::SetLevelOpenedCallback([](const std::string& /*relPath*/) {
+            cmo::runtime::NotifyClassicDynamicLevelLoaded();
+        });
+        cmo::hooks::SetOutfitObservedCallback([](const std::string& outfitTrm) {
+            cmo::runtime::NotifyClassicDynamicOutfitTrm(outfitTrm);
+        });
+    } else if (!useHybridTrm) {
         if (!cfg.forceOutfit.empty()) {
             CMO_LOG_INFO("Manual ForceOutfit configured: %s", cfg.forceOutfit.c_str());
         }
