@@ -2,7 +2,7 @@
 
 A runtime mod for **Tomb Raider I–III Remastered** that lets you swap Lara's **authentic 1996–1998 Classic low-poly outfits** live in **Classic graphics mode** across **TR1, TR2 (+ Golden Mask), and TR3**—from both the in-game **Pause Menu** and **Photo Mode**—with native Classic lighting, cross-game support, and automatic fallback.
 
-> Looking to use the **Remastered HD `.TRM` outfits** inside Classic mode instead? See the companion standalone mod **RemasteredLaraInClassic**!
+> Looking to use the **Remastered HD `.TRM` outfits** inside Classic mode instead? See the companion standalone mod [**RemasteredLaraInClassic**](https://github.com/SidDays/TR123RemasteredLaraInClassic)!
 
 ---
 
