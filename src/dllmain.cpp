@@ -41,7 +41,7 @@ DWORD WINAPI ModInitThread(LPVOID) {
         cfg.logLevel < 0 ? 0 : (cfg.logLevel > 2 ? 2 : cfg.logLevel));
     cmo::log::Init(gameDir + L"\\ClassicModeOutfits.log", cfg.enableLogging, maxLevel);
 
-    CMO_LOG_INFO("ClassicModeOutfits v1.0.0 initializing (outfitMenuInClassic=%d)",
+    CMO_LOG_INFO("ClassicModeOutfits v2.0.0 initializing (outfitMenuInClassic=%d)",
                  cfg.enableOutfitMenuInClassic ? 1 : 0);
 
     if (!cfg.enabled) {
