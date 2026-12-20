@@ -1860,6 +1860,52 @@ void AttachClassicDynamicTr45ToGameDll(HMODULE gameDll, const char* dllLabel, co
         }
     }
 
+    // 8. Dynamic Young Lara 2-pigtail vs Adult 1-braid switching in Classic mode (regardless of source level):
+    //    Both tomb4.dll and tomb5.dll already have dynamic outfit-based hair logic (`outfit->group == 2`)
+    //    for Remastered mode, right next to a 2-byte `je` that falls back to the source level's young-Lara
+    //    flag in Classic mode. NOPing those 2-byte `je` instructions makes Classic mode use the exact same
+    //    outfit-driven 2-pigtail / 1-braid physics and rendering without touching gameplay/collision flags!
+    {
+        const std::uint8_t nop2[2] = {0x90, 0x90};
+        int hairPatched = 0;
+        for (std::size_t i = 2; i + 12 <= textSize; ++i) {
+            std::uint8_t* p = textStart + i;
+            // Pattern A: `74 <rel8>` immediately followed by `mov reg, [reg+0x4F8]; cmp dword ptr [reg], 2`
+            if (p[-2] == 0x74 &&
+                (p[0] == 0x48 || p[0] == 0x49) && p[1] == 0x8B && (p[2] >= 0x80 && p[2] <= 0x87) &&
+                p[3] == 0xF8 && p[4] == 0x04 && p[5] == 0x00 && p[6] == 0x00 &&
+                p[7] == 0x83 && (p[8] >= 0x38 && p[8] <= 0x3F) && p[9] == 0x02) {
+                if (PatchBytes(p - 2, nop2, sizeof(nop2))) {
+                    ++hairPatched;
+                }
+            }
+            // Pattern B: `mov [reg+0x4F8], reg; je +7; cmp dword ptr [reg], 2` (Pause Menu / Photo Mode outfit change)
+            else if (p[0] == 0x48 && p[1] == 0x89 && (p[2] >= 0x80 && p[2] <= 0x9F) &&
+                     p[3] == 0xF8 && p[4] == 0x04 && p[5] == 0x00 && p[6] == 0x00 &&
+                     p[7] == 0x74 && p[8] == 0x07 &&
+                     p[9] == 0x83 && (p[10] >= 0x38 && p[10] <= 0x3F) && p[11] == 0x02) {
+                if (PatchBytes(p + 7, nop2, sizeof(nop2))) {
+                    ++hairPatched;
+                }
+            }
+            // Pattern C: `test byte ptr [rcx+9E4h], 1; je +0x4E; test ebx, ebx; jne +0x30; mov rcx, [rcx+4F8h]; cmp dword [rcx], 2`
+            else if (i >= 11 &&
+                     p[-11] == 0xF6 && p[-10] == 0x81 && p[-9] == 0xE4 && p[-8] == 0x09 &&
+                     p[-7] == 0x00 && p[-6] == 0x00 && p[-5] == 0x01 &&
+                     p[-4] == 0x74 && p[-3] == 0x4E && p[-2] == 0x85 && p[-1] == 0xDB &&
+                     p[0] == 0x75 && p[1] == 0x30 &&
+                     p[2] == 0x48 && p[3] == 0x8B && p[4] == 0x89 &&
+                     p[5] == 0xF8 && p[6] == 0x04 && p[7] == 0x00 && p[8] == 0x00 &&
+                     p[9] == 0x83 && p[10] == 0x39 && p[11] == 0x02) {
+                if (PatchBytes(p - 4, nop2, sizeof(nop2))) {
+                    ++hairPatched;
+                }
+            }
+        }
+        CMO_LOG_INFO("[TR45] Enabled outfit-driven Classic braid count in %s (%d sites patched)",
+                     dllLabel, hairPatched);
+    }
+
     slot.origDrawLaraHookTarget = reinterpret_cast<FnDrawLaraHookTarget>(drawTargetFn);
     int callCount = 0;
     for (std::uint8_t* callSite : drawCallSites) {
