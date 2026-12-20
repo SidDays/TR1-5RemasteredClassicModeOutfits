@@ -40,6 +40,7 @@ Config LoadConfig(const std::wstring& gameDir) {
     cfg.autoExtractFromGameFiles =
         GetPrivateProfileIntW(L"Outfits", L"AutoExtractFromGameFiles", 1, iniPath.c_str()) != 0;
     cfg.customAssetsDir = ReadIniString(iniPath, L"Outfits", L"CustomAssetsDir", L"ClassicOutfits");
+    cfg.tr123GameDir = ReadIniString(iniPath, L"Outfits", L"TR123GameDir", L"");
     cfg.forceOutfit = WideToUtf8(ReadIniString(iniPath, L"Outfits", L"ForceOutfit", L""));
 
     return cfg;

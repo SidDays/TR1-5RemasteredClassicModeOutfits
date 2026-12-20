@@ -17,11 +17,13 @@ namespace {
 
 using FnCreateFileW = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 using FnLoadLibraryA = HMODULE(WINAPI*)(LPCSTR);
+using FnLoadLibraryW = HMODULE(WINAPI*)(LPCWSTR);
 using FnLoadLibraryExA = HMODULE(WINAPI*)(LPCSTR, HANDLE, DWORD);
 using FnLoadLibraryExW = HMODULE(WINAPI*)(LPCWSTR, HANDLE, DWORD);
 
 FnCreateFileW g_origCreateFileW = nullptr;
 FnLoadLibraryA g_origLoadLibraryA = nullptr;
+FnLoadLibraryW g_origLoadLibraryW = nullptr;
 FnLoadLibraryExA g_origLoadLibraryExA = nullptr;
 FnLoadLibraryExW g_origLoadLibraryExW = nullptr;
 
@@ -92,7 +94,10 @@ std::string SanitizePathForLog(LPCWSTR rawPath) {
 }
 
 bool IsClassicLevelFile(const std::string& relPath) {
-    return EndsWithInsensitive(relPath, ".PHD") || EndsWithInsensitive(relPath, ".TR2");
+    return EndsWithInsensitive(relPath, ".PHD") ||
+           EndsWithInsensitive(relPath, ".TR2") ||
+           EndsWithInsensitive(relPath, ".TR4") ||
+           EndsWithInsensitive(relPath, ".TRC");
 }
 
 bool IsOutfitTrmFile(const std::string& relPath, std::string& outFileName) {
@@ -111,7 +116,9 @@ bool IsGameDllName(const std::string& name) {
     const std::string upper = ToUpperAscii(name);
     return EndsWithInsensitive(upper, "TOMB1.DLL") ||
            EndsWithInsensitive(upper, "TOMB2.DLL") ||
-           EndsWithInsensitive(upper, "TOMB3.DLL");
+           EndsWithInsensitive(upper, "TOMB3.DLL") ||
+           EndsWithInsensitive(upper, "TOMB4.DLL") ||
+           EndsWithInsensitive(upper, "TOMB5.DLL");
 }
 
 void HookGameModule(HMODULE mod, const char* label);
@@ -171,6 +178,19 @@ HMODULE WINAPI Hook_LoadLibraryA(LPCSTR lpLibFileName) {
         t_inHook = true;
         HookGameModule(mod, lpLibFileName);
         t_inHook = false;
+    }
+    return mod;
+}
+
+HMODULE WINAPI Hook_LoadLibraryW(LPCWSTR lpLibFileName) {
+    HMODULE mod = g_origLoadLibraryW(lpLibFileName);
+    if (!t_inHook && mod != nullptr && lpLibFileName != nullptr) {
+        const std::string name = SanitizePathForLog(lpLibFileName);
+        if (IsGameDllName(name)) {
+            t_inHook = true;
+            HookGameModule(mod, name.c_str());
+            t_inHook = false;
+        }
     }
     return mod;
 }
@@ -236,22 +256,31 @@ bool InstallFileHooks(const std::wstring& gameDir) {
     if (k32 != nullptr) {
         g_origCreateFileW = reinterpret_cast<FnCreateFileW>(GetProcAddress(k32, "CreateFileW"));
         g_origLoadLibraryA = reinterpret_cast<FnLoadLibraryA>(GetProcAddress(k32, "LoadLibraryA"));
+        g_origLoadLibraryW = reinterpret_cast<FnLoadLibraryW>(GetProcAddress(k32, "LoadLibraryW"));
         g_origLoadLibraryExA = reinterpret_cast<FnLoadLibraryExA>(GetProcAddress(k32, "LoadLibraryExA"));
         g_origLoadLibraryExW = reinterpret_cast<FnLoadLibraryExW>(GetProcAddress(k32, "LoadLibraryExW"));
     }
 
-    HookGameModule(exeMod, "tomb123.exe");
+    wchar_t exePath[MAX_PATH] = {};
+    std::string exeLabel = "host.exe";
+    if (GetModuleFileNameW(exeMod, exePath, MAX_PATH) > 0) {
+        exeLabel = SanitizePathForLog(exePath);
+    }
+
+    HookGameModule(exeMod, exeLabel.c_str());
 
     int libHooks = 0;
     libHooks += HookModuleImport(exeMod, "KERNEL32.dll", "LoadLibraryA", reinterpret_cast<void*>(&Hook_LoadLibraryA),
                                  reinterpret_cast<void**>(&g_origLoadLibraryA)) ? 1 : 0;
+    libHooks += HookModuleImport(exeMod, "KERNEL32.dll", "LoadLibraryW", reinterpret_cast<void*>(&Hook_LoadLibraryW),
+                                 reinterpret_cast<void**>(&g_origLoadLibraryW)) ? 1 : 0;
     libHooks += HookModuleImport(exeMod, "KERNEL32.dll", "LoadLibraryExA", reinterpret_cast<void*>(&Hook_LoadLibraryExA),
                                  reinterpret_cast<void**>(&g_origLoadLibraryExA)) ? 1 : 0;
     libHooks += HookModuleImport(exeMod, "KERNEL32.dll", "LoadLibraryExW", reinterpret_cast<void*>(&Hook_LoadLibraryExW),
                                  reinterpret_cast<void**>(&g_origLoadLibraryExW)) ? 1 : 0;
-    CMO_LOG_INFO("[Hooks] Installed %d/3 LoadLibrary IAT hooks in tomb123.exe", libHooks);
+    CMO_LOG_INFO("[Hooks] Installed %d/4 LoadLibrary IAT hooks in %s", libHooks, exeLabel.c_str());
 
-    for (const wchar_t* dll : {L"tomb1.dll", L"tomb2.dll", L"tomb3.dll"}) {
+    for (const wchar_t* dll : {L"tomb1.dll", L"tomb2.dll", L"tomb3.dll", L"tomb4.dll", L"tomb5.dll"}) {
         if (HMODULE mod = GetModuleHandleW(dll); mod != nullptr) {
             HookGameModule(mod, WideToUtf8(dll).c_str());
         }

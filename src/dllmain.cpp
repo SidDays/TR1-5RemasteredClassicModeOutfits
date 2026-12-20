@@ -6,11 +6,21 @@
 #include "runtime/classic_dynamic.h"
 
 #include <Windows.h>
+#include <algorithm>
+#include <cctype>
 #include <string>
 
 namespace {
 
 HMODULE g_selfModule = nullptr;
+
+bool IsTr45DllName(const std::string& name) {
+    std::string upper = name;
+    std::transform(upper.begin(), upper.end(), upper.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    return (upper.size() >= 9 && upper.substr(upper.size() - 9) == "TOMB4.DLL") ||
+           (upper.size() >= 9 && upper.substr(upper.size() - 9) == "TOMB5.DLL");
+}
 
 std::wstring GetModuleDirectory(HMODULE mod) {
     wchar_t path[MAX_PATH] = {};
@@ -52,14 +62,20 @@ DWORD WINAPI ModInitThread(LPVOID) {
         cmo::runtime::ClassicDynamicOptions dynOpts;
         dynOpts.gameDir = gameDir;
         dynOpts.customAssetsDir = cfg.customAssetsDir;
+        dynOpts.tr123GameDir = cfg.tr123GameDir;
         dynOpts.autoExtractFromGameFiles = cfg.autoExtractFromGameFiles;
         dynOpts.enableOutfitMenuInClassic = cfg.enableOutfitMenuInClassic;
         dynOpts.forceOutfit = cfg.forceOutfit;
-        cmo::runtime::AttachClassicDynamicToGameDll(mod, dllName.c_str(), dynOpts);
+        if (IsTr45DllName(dllName)) {
+            cmo::runtime::AttachClassicDynamicTr45ToGameDll(mod, dllName.c_str(), dynOpts);
+        } else {
+            cmo::runtime::AttachClassicDynamicToGameDll(mod, dllName.c_str(), dynOpts);
+        }
     });
 
     cmo::hooks::SetLevelOpenedCallback([](const std::string& /*relPath*/) {
         cmo::runtime::NotifyClassicDynamicLevelLoaded();
+        cmo::runtime::NotifyClassicDynamicTr45LevelLoaded();
     });
 
     cmo::hooks::SetOutfitObservedCallback([](const std::string& outfitTrm) {

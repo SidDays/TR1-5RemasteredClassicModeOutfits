@@ -11,6 +11,8 @@ enum class GameVersion {
     TR1, // .PHD (0x00000020)
     TR2, // .TR2 (0x0000002D)
     TR3, // .TR2 (0xFF080038 or 0xFF180038)
+    TR4, // .TR4 ("TRX4")
+    TR5, // .TRC ("TRX5")
 };
 
 #pragma pack(push, 1)
@@ -44,8 +46,9 @@ struct LevelFile {
     std::vector<std::uint8_t> preTextilesBlock; // 8-bit + 16-bit palettes for TR2/TR3
 
     std::uint32_t numTextiles = 0;
-    std::vector<std::uint8_t> textiles8;  // numTextiles * 65536
-    std::vector<std::uint8_t> textiles16; // TR2/TR3: numTextiles * 131072 (empty for TR1)
+    std::vector<std::uint8_t> textiles8;  // numTextiles * 65536 (TR1-3)
+    std::vector<std::uint8_t> textiles16; // TR2/TR3: numTextiles * 131072 (empty for TR1/TR4/TR5)
+    std::vector<std::uint8_t> textiles32; // TR4/TR5: numTextiles * 262144 RGBA32 (empty for TR1-3)
 
     // Unused uint32 + Rooms + FloorData (preserved verbatim)
     std::vector<std::uint8_t> roomsAndFloorBlock;
@@ -66,6 +69,7 @@ struct LevelFile {
     // TR1/TR2: ObjectTextures comes here; TR3: Sprites/Cameras/Boxes/Overlaps/Zones/AnimTex come before ObjectTextures!
     std::vector<std::uint8_t> preObjectTexturesBlock; // TR3 only (StaticMeshes -> ObjectTextures)
     std::vector<ObjectTexture> objectTextures;
+    std::vector<std::uint16_t> objectTextureNewFlags; // TR4/TR5 parallel array (empty for TR1-3)
 
     // Everything after ObjectTextures to EOF (Sprites, Entities, Palette [TR1], Sounds, etc. — preserved verbatim)
     std::vector<std::uint8_t> tailBlock;
@@ -87,7 +91,7 @@ Moveable* FindMoveable(LevelFile& level, std::uint32_t objectId);
 // Computes the exact byte size of a single mesh inside level.meshData starting at byteOffset.
 bool GetMeshByteSize(const LevelFile& level, std::uint32_t byteOffset, std::uint32_t& outSizeBytes);
 
-// Returns a human-readable version string ("TR1", "TR2", "TR3", "Unknown").
+// Returns a human-readable version string ("TR1", "TR2", "TR3", "TR4", "TR5", "Unknown").
 const char* GameVersionName(GameVersion v);
 
 } // namespace cmo::tr

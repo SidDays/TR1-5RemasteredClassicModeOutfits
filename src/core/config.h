@@ -12,6 +12,7 @@ struct Config {
 
     bool autoExtractFromGameFiles = true;
     std::wstring customAssetsDir = L"ClassicOutfits";
+    std::wstring tr123GameDir; // Optional path to Tomb Raider I-III Remastered (for TR1-3 donors in TR4/TR5)
     std::string forceOutfit;
 };
 

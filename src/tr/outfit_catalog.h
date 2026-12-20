@@ -28,15 +28,18 @@ bool ResolveOutfitDonor(
     const std::string& outfitIdOrTrm,
     OutfitResolution& outResolution);
 
-// Resolves a donor classic level file for the requested outfit ID across ANY game (TR1, TR2, or TR3),
+// Resolves a donor classic level file for the requested outfit ID across ANY game (TR1-TR5),
 // enabling cross-game classic outfits in classic_dynamic mode.
+// Optional extraGameDir allows TR4/TR5 to locate TR1-3 built-in donors (auto-detecting sibling
+// "..\Tomb Raider I-III Remastered" when empty).
 bool ResolveOutfitDonorAnyGame(
     const std::wstring& gameDir,
     const std::wstring& customAssetsDir,
     bool autoExtractFromGameFiles,
     GameVersion targetGame,
     const std::string& outfitIdOrTrm,
-    OutfitResolution& outResolution);
+    OutfitResolution& outResolution,
+    const std::wstring& extraGameDir = L"");
 
 // Returns all available classic outfits (custom + built-in) for the specified game version,
 // used to pre-splice outfits into a level for instant live mid-level swapping.

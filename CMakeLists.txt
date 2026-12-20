@@ -34,6 +34,7 @@ add_library(hid SHARED
     src/hooks/iat_hook.cpp
     src/hooks/file_hooks.cpp
     src/runtime/classic_dynamic.cpp
+    src/runtime/classic_dynamic_tr45.cpp
 )
 
 target_include_directories(hid PRIVATE

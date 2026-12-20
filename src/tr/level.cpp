@@ -122,9 +122,247 @@ const char* GameVersionName(GameVersion v) {
         case GameVersion::TR1: return "TR1";
         case GameVersion::TR2: return "TR2";
         case GameVersion::TR3: return "TR3";
+        case GameVersion::TR4: return "TR4";
+        case GameVersion::TR5: return "TR5";
         default:               return "Unknown";
     }
 }
+
+namespace {
+
+bool ParseTrx45Level(Reader& r, GameVersion ver, LevelFile& outLevel, std::string& outError) {
+    const bool isTr5 = (ver == GameVersion::TR5);
+    outLevel.version = ver;
+
+    std::int16_t numRoomPages = 0, numObjPages = 0, numBumpPages = 0;
+    std::uint32_t texBytes = 0;
+    if (!r.Read(numRoomPages) || !r.Read(numObjPages) || !r.Read(numBumpPages) || !r.Read(texBytes)) {
+        outError = "EOF reading TRX4/TRX5 texture header";
+        return false;
+    }
+
+    const std::size_t extraPages = isTr5 ? 3u : 2u;
+    const std::size_t totalTexBytes = static_cast<std::size_t>(texBytes) + extraPages * 0x40000u;
+    if (totalTexBytes > r.Remaining()) {
+        outError = "EOF reading TRX4/TRX5 RGBA32 textiles";
+        return false;
+    }
+    outLevel.numTextiles = static_cast<std::uint32_t>(totalTexBytes / 0x40000u);
+    if (!r.ReadBytes(totalTexBytes, outLevel.textiles32)) {
+        outError = "Failed reading TRX4/TRX5 textiles32";
+        return false;
+    }
+
+    // Skip rooms
+    if (!isTr5) {
+        std::uint16_t numRooms = 0;
+        if (!r.Read(numRooms)) { outError = "EOF reading TRX4 numRooms"; return false; }
+        for (std::uint16_t i = 0; i < numRooms; ++i) {
+            if (!r.Skip(16)) { outError = "EOF in TRX4 RoomInfo"; return false; }
+            std::uint32_t dataWords = 0;
+            if (!r.Read(dataWords) || !r.Skip(static_cast<std::size_t>(dataWords) * 2)) {
+                outError = "EOF in TRX4 RoomData"; return false;
+            }
+            std::uint16_t nDoors = 0;
+            if (!r.Read(nDoors) || !r.Skip(static_cast<std::size_t>(nDoors) * 32)) {
+                outError = "EOF in TRX4 RoomDoors"; return false;
+            }
+            std::uint16_t nz = 0, nx = 0;
+            if (!r.Read(nz) || !r.Read(nx) || !r.Skip(static_cast<std::size_t>(nz) * nx * 8)) {
+                outError = "EOF in TRX4 RoomSectors"; return false;
+            }
+            if (!r.Skip(4)) { outError = "EOF in TRX4 RoomAmbient"; return false; }
+            std::uint16_t nLights = 0;
+            if (!r.Read(nLights) || !r.Skip(static_cast<std::size_t>(nLights) * 46)) {
+                outError = "EOF in TRX4 RoomLights"; return false;
+            }
+            std::uint16_t nStatics = 0;
+            if (!r.Read(nStatics) || !r.Skip(static_cast<std::size_t>(nStatics) * 20)) {
+                outError = "EOF in TRX4 RoomStatics"; return false;
+            }
+            if (!r.Skip(7)) { outError = "EOF in TRX4 RoomTail"; return false; }
+        }
+    } else {
+        std::uint16_t unk = 0, numRooms = 0;
+        if (!r.Read(unk) || !r.Read(numRooms)) { outError = "EOF reading TRX5 numRooms"; return false; }
+        for (std::uint16_t i = 0; i < numRooms; ++i) {
+            if (!r.Skip(16)) { outError = "EOF in TRX5 RoomInfo"; return false; }
+            std::uint16_t nDoors = 0;
+            if (!r.Read(nDoors) || !r.Skip(static_cast<std::size_t>(nDoors) * 32)) {
+                outError = "EOF in TRX5 RoomDoors"; return false;
+            }
+            std::uint16_t nz = 0, nx = 0;
+            if (!r.Read(nz) || !r.Read(nx) || !r.Skip(static_cast<std::size_t>(nz) * nx * 8)) {
+                outError = "EOF in TRX5 RoomSectors"; return false;
+            }
+            if (!r.Skip(4)) { outError = "EOF in TRX5 RoomAmbient"; return false; }
+            std::uint16_t nLights = 0;
+            if (!r.Read(nLights) || !r.Skip(static_cast<std::size_t>(nLights) * 88)) {
+                outError = "EOF in TRX5 RoomLights"; return false;
+            }
+            std::uint32_t nFogBulbs = 0;
+            if (!r.Read(nFogBulbs) || !r.Skip(static_cast<std::size_t>(nFogBulbs) * 36)) {
+                outError = "EOF in TRX5 FogBulbs"; return false;
+            }
+            std::uint16_t nStatics = 0;
+            if (!r.Read(nStatics) || !r.Skip(static_cast<std::size_t>(nStatics) * 20)) {
+                outError = "EOF in TRX5 RoomStatics"; return false;
+            }
+            if (!r.Skip(7)) { outError = "EOF in TRX5 RoomTail"; return false; }
+            std::uint32_t nLayers = 0;
+            if (!r.Read(nLayers)) { outError = "EOF in TRX5 nLayers"; return false; }
+            for (std::uint32_t li = 0; li < nLayers; ++li) {
+                std::uint16_t nv = 0, u1 = 0, u2 = 0, nq = 0, nt = 0, u3 = 0, u4 = 0;
+                if (!r.Read(nv) || !r.Read(u1) || !r.Read(u2) || !r.Read(nq) ||
+                    !r.Read(nt) || !r.Read(u3) || !r.Read(u4)) {
+                    outError = "EOF in TRX5 layer header"; return false;
+                }
+                const std::size_t layerBytes =
+                    24u +
+                    static_cast<std::size_t>(nv) * 28u +
+                    static_cast<std::size_t>(nq) * 12u +
+                    static_cast<std::size_t>(nt) * 10u;
+                if (!r.Skip(layerBytes)) { outError = "EOF in TRX5 layer data"; return false; }
+            }
+            if (!r.Skip(4)) { outError = "EOF in TRX5 room end uint32"; return false; }
+        }
+    }
+
+    // FloorData
+    std::uint32_t nFloorData = 0;
+    if (!r.Read(nFloorData) || !r.Skip(static_cast<std::size_t>(nFloorData) * 2)) {
+        outError = "EOF reading TRX4/5 FloorData"; return false;
+    }
+
+    // MeshData (uint16 words)
+    std::uint32_t nMeshDataWords = 0;
+    if (!r.Read(nMeshDataWords)) { outError = "EOF reading TRX4/5 nMeshDataWords"; return false; }
+    if (static_cast<std::size_t>(nMeshDataWords) * 2 > r.Remaining()) {
+        outError = "EOF reading TRX4/5 MeshData"; return false;
+    }
+    outLevel.meshData.resize(nMeshDataWords);
+    for (std::uint32_t i = 0; i < nMeshDataWords; ++i) {
+        r.Read(outLevel.meshData[i]);
+    }
+
+    // MeshPointers (uint32 byte offsets into meshData)
+    std::uint32_t nMeshPtrs = 0;
+    if (!r.Read(nMeshPtrs)) { outError = "EOF reading TRX4/5 nMeshPtrs"; return false; }
+    if (static_cast<std::size_t>(nMeshPtrs) * 4 > r.Remaining()) {
+        outError = "EOF reading TRX4/5 MeshPointers"; return false;
+    }
+    outLevel.meshPointers.resize(nMeshPtrs);
+    for (std::uint32_t i = 0; i < nMeshPtrs; ++i) {
+        r.Read(outLevel.meshPointers[i]);
+    }
+
+    // Animations (40 bytes each in TR4/TR5!), StateChanges, AnimDispatches, AnimCommands, MeshTrees, Frames
+    auto skipTable = [&](std::size_t elemSize, const char* errMsg) -> bool {
+        std::uint32_t cnt = 0;
+        if (!r.Read(cnt) || !r.Skip(static_cast<std::size_t>(cnt) * elemSize)) {
+            outError = errMsg;
+            return false;
+        }
+        return true;
+    };
+
+    if (!skipTable(40, "EOF reading TRX4/5 Animations") ||
+        !skipTable(6, "EOF reading TRX4/5 StateChanges") ||
+        !skipTable(8, "EOF reading TRX4/5 AnimDispatches") ||
+        !skipTable(2, "EOF reading TRX4/5 AnimCommands") ||
+        !skipTable(4, "EOF reading TRX4/5 MeshTrees") ||
+        !skipTable(2, "EOF reading TRX4/5 Frames")) {
+        return false;
+    }
+
+    // Moveables (18 bytes each)
+    std::uint32_t nMoveables = 0;
+    if (!r.Read(nMoveables) || static_cast<std::size_t>(nMoveables) * sizeof(Moveable) > r.Remaining()) {
+        outError = "EOF reading TRX4/5 Moveables"; return false;
+    }
+    outLevel.moveables.resize(nMoveables);
+    for (std::uint32_t i = 0; i < nMoveables; ++i) {
+        r.Read(outLevel.moveables[i]);
+    }
+
+    if (!skipTable(32, "EOF reading TRX4/5 StaticMeshes")) {
+        return false;
+    }
+
+    // "SPR" marker
+    std::vector<std::uint8_t> tag;
+    if (!r.ReadBytes(3, tag) || tag[0] != 'S' || tag[1] != 'P' || tag[2] != 'R') {
+        outError = "Missing SPR marker in TRX4/5 level";
+        return false;
+    }
+
+    if (!skipTable(16, "EOF reading TRX4/5 SpriteTextures") ||
+        !skipTable(8, "EOF reading TRX4/5 SpriteSeqs") ||
+        !skipTable(16, "EOF reading TRX4/5 Cameras") ||
+        !skipTable(40, "EOF reading TRX4/5 Flybys") ||
+        !skipTable(16, "EOF reading TRX4/5 SoundSources")) {
+        return false;
+    }
+
+    std::uint32_t nBoxes = 0;
+    if (!r.Read(nBoxes) || !r.Skip(static_cast<std::size_t>(nBoxes) * 8)) {
+        outError = "EOF reading TRX4/5 Boxes"; return false;
+    }
+    if (!skipTable(2, "EOF reading TRX4/5 Overlaps")) {
+        return false;
+    }
+    if (!r.Skip(static_cast<std::size_t>(nBoxes) * 20)) {
+        outError = "EOF reading TRX4/5 Zones"; return false;
+    }
+    if (!skipTable(2, "EOF reading TRX4/5 AnimTex")) {
+        return false;
+    }
+    if (!r.Skip(1)) {
+        outError = "EOF reading TRX4/5 uvRotate"; return false;
+    }
+
+    // "TEX" marker
+    if (!r.ReadBytes(3, tag) || tag[0] != 'T' || tag[1] != 'E' || tag[2] != 'X') {
+        outError = "Missing TEX marker in TRX4/5 level";
+        return false;
+    }
+
+    std::uint32_t nObjTex = 0;
+    if (!r.Read(nObjTex) || static_cast<std::size_t>(nObjTex) * 38u > r.Remaining()) {
+        outError = "EOF reading TRX4/5 ObjectTextures"; return false;
+    }
+    outLevel.objectTextures.resize(nObjTex);
+    outLevel.objectTextureNewFlags.resize(nObjTex);
+    for (std::uint32_t i = 0; i < nObjTex; ++i) {
+        std::uint16_t attr = 0, tileAndFlag = 0, newFlags = 0;
+        std::uint16_t uvWords[8] = {};
+        if (!r.Read(attr) || !r.Read(tileAndFlag) || !r.Read(newFlags)) {
+            outError = "EOF inside TRX4/5 ObjectTexture header"; return false;
+        }
+        for (int k = 0; k < 8; ++k) {
+            if (!r.Read(uvWords[k])) {
+                outError = "EOF inside TRX4/5 ObjectTexture UVs"; return false;
+            }
+        }
+        if (!r.Skip(16)) {
+            outError = "EOF skipping TRX4/5 ObjectTexture tail"; return false;
+        }
+        ObjectTexture& ot = outLevel.objectTextures[i];
+        ot.attribute = attr;
+        ot.tileAndFlag = tileAndFlag;
+        for (int v = 0; v < 4; ++v) {
+            ot.vertices[v * 4 + 0] = static_cast<std::uint8_t>(uvWords[v * 2 + 0] & 0xFFu);
+            ot.vertices[v * 4 + 1] = static_cast<std::uint8_t>((uvWords[v * 2 + 0] >> 8) & 0xFFu);
+            ot.vertices[v * 4 + 2] = static_cast<std::uint8_t>(uvWords[v * 2 + 1] & 0xFFu);
+            ot.vertices[v * 4 + 3] = static_cast<std::uint8_t>((uvWords[v * 2 + 1] >> 8) & 0xFFu);
+        }
+        outLevel.objectTextureNewFlags[i] = newFlags;
+    }
+
+    return true;
+}
+
+} // namespace
 
 bool ParseLevel(const std::vector<std::uint8_t>& bytes, LevelFile& outLevel, std::string& outError) {
     outLevel = LevelFile{};
@@ -133,6 +371,13 @@ bool ParseLevel(const std::vector<std::uint8_t>& bytes, LevelFile& outLevel, std
     if (!r.Read(outLevel.rawVersion)) {
         outError = "File too small for version header";
         return false;
+    }
+
+    if (outLevel.rawVersion == 0x34585254u) { // "TRX4"
+        return ParseTrx45Level(r, GameVersion::TR4, outLevel, outError);
+    }
+    if (outLevel.rawVersion == 0x35585254u) { // "TRX5"
+        return ParseTrx45Level(r, GameVersion::TR5, outLevel, outError);
     }
 
     if (outLevel.rawVersion == 0x00000020u) {
@@ -362,6 +607,10 @@ bool SerializeLevel(const LevelFile& level, std::vector<std::uint8_t>& outBytes,
         outError = "Cannot serialize unknown level version";
         return false;
     }
+    if (level.version == GameVersion::TR4 || level.version == GameVersion::TR5) {
+        outError = "Serialization is not supported for TR4/TR5 levels";
+        return false;
+    }
 
     outBytes.clear();
     AppendPod(outBytes, level.rawVersion);
@@ -451,9 +700,13 @@ bool GetMeshByteSize(const LevelFile& level, std::uint32_t byteOffset, std::uint
     if (off + 10 > totalBytes) return false;
     off += 10;
 
+    const bool isTr45 = (level.version == GameVersion::TR4 || level.version == GameVersion::TR5);
+
     // NumVertices (int16) + Vertices (6 bytes each)
-    std::int16_t numVerts = 0;
-    if (!readI16(numVerts) || numVerts < 0) return false;
+    std::int16_t numVertsRaw = 0;
+    if (!readI16(numVertsRaw)) return false;
+    const std::int16_t numVerts = isTr45 ? static_cast<std::int16_t>(numVertsRaw & 0x00FF) : numVertsRaw;
+    if (numVerts < 0) return false;
     off += static_cast<std::size_t>(numVerts) * 6;
     if (off > totalBytes) return false;
 
@@ -467,29 +720,43 @@ bool GetMeshByteSize(const LevelFile& level, std::uint32_t byteOffset, std::uint
     }
     if (off > totalBytes) return false;
 
-    // TexturedQuads: count (int16) + 10 bytes each
-    std::int16_t numTexQuads = 0;
-    if (!readI16(numTexQuads) || numTexQuads < 0) return false;
-    off += static_cast<std::size_t>(numTexQuads) * 10;
-    if (off > totalBytes) return false;
+    if (isTr45) {
+        // TR4/TR5: TexturedQuads (12 bytes each: 4 verts + texIdx + effects),
+        //          TexturedTriangles (10 bytes each: 3 verts + texIdx + effects).
+        std::int16_t numTexQuads = 0;
+        if (!readI16(numTexQuads) || numTexQuads < 0) return false;
+        off += static_cast<std::size_t>(numTexQuads) * 12;
+        if (off > totalBytes) return false;
 
-    // TexturedTriangles: count (int16) + 8 bytes each
-    std::int16_t numTexTris = 0;
-    if (!readI16(numTexTris) || numTexTris < 0) return false;
-    off += static_cast<std::size_t>(numTexTris) * 8;
-    if (off > totalBytes) return false;
+        std::int16_t numTexTris = 0;
+        if (!readI16(numTexTris) || numTexTris < 0) return false;
+        off += static_cast<std::size_t>(numTexTris) * 10;
+        if (off > totalBytes) return false;
+    } else {
+        // TexturedQuads: count (int16) + 10 bytes each
+        std::int16_t numTexQuads = 0;
+        if (!readI16(numTexQuads) || numTexQuads < 0) return false;
+        off += static_cast<std::size_t>(numTexQuads) * 10;
+        if (off > totalBytes) return false;
 
-    // ColouredQuads: count (int16) + 10 bytes each
-    std::int16_t numColQuads = 0;
-    if (!readI16(numColQuads) || numColQuads < 0) return false;
-    off += static_cast<std::size_t>(numColQuads) * 10;
-    if (off > totalBytes) return false;
+        // TexturedTriangles: count (int16) + 8 bytes each
+        std::int16_t numTexTris = 0;
+        if (!readI16(numTexTris) || numTexTris < 0) return false;
+        off += static_cast<std::size_t>(numTexTris) * 8;
+        if (off > totalBytes) return false;
 
-    // ColouredTriangles: count (int16) + 8 bytes each
-    std::int16_t numColTris = 0;
-    if (!readI16(numColTris) || numColTris < 0) return false;
-    off += static_cast<std::size_t>(numColTris) * 8;
-    if (off > totalBytes) return false;
+        // ColouredQuads: count (int16) + 10 bytes each
+        std::int16_t numColQuads = 0;
+        if (!readI16(numColQuads) || numColQuads < 0) return false;
+        off += static_cast<std::size_t>(numColQuads) * 10;
+        if (off > totalBytes) return false;
+
+        // ColouredTriangles: count (int16) + 8 bytes each
+        std::int16_t numColTris = 0;
+        if (!readI16(numColTris) || numColTris < 0) return false;
+        off += static_cast<std::size_t>(numColTris) * 8;
+        if (off > totalBytes) return false;
+    }
 
     // Meshes in MeshData are aligned to 4-byte boundaries in TR1-3.
     const std::size_t unpadded = off - byteOffset;

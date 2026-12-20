@@ -35,19 +35,24 @@ bool TestSingleLevel(const fs::path& p, bool verbose) {
         return false;
     }
 
-    std::vector<std::uint8_t> roundTrip;
-    if (!cmo::tr::SerializeLevel(lvl, roundTrip, err)) {
-        std::cerr << "[FAIL] Serialize error in " << p.filename().string() << ": " << err << "\n";
-        return false;
+    if (lvl.version != cmo::tr::GameVersion::TR4 && lvl.version != cmo::tr::GameVersion::TR5) {
+        std::vector<std::uint8_t> roundTrip;
+        if (!cmo::tr::SerializeLevel(lvl, roundTrip, err)) {
+            std::cerr << "[FAIL] Serialize error in " << p.filename().string() << ": " << err << "\n";
+            return false;
+        }
+
+        if (raw != roundTrip) {
+            std::cerr << "[FAIL] Round-trip byte mismatch in " << p.filename().string()
+                      << " (orig=" << raw.size() << ", out=" << roundTrip.size() << ")\n";
+            return false;
+        }
     }
 
-    if (raw != roundTrip) {
-        std::cerr << "[FAIL] Round-trip byte mismatch in " << p.filename().string()
-                  << " (orig=" << raw.size() << ", out=" << roundTrip.size() << ")\n";
-        return false;
-    }
-
-    const auto* lara = cmo::tr::FindMoveable(lvl, (lvl.version == cmo::tr::GameVersion::TR3) ? 315u : 0u);
+    const std::uint32_t preferredSlot =
+        (lvl.version == cmo::tr::GameVersion::TR3) ? 315u :
+        ((lvl.version == cmo::tr::GameVersion::TR4 || lvl.version == cmo::tr::GameVersion::TR5) ? 8u : 0u);
+    const auto* lara = cmo::tr::FindMoveable(lvl, preferredSlot);
     if (lara == nullptr) {
         lara = cmo::tr::FindMoveable(lvl, 0u);
     }
@@ -99,7 +104,7 @@ int main(int argc, char** argv) {
             if (!entry.is_regular_file()) continue;
             auto ext = entry.path().extension().string();
             for (char& c : ext) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-            if (ext == ".PHD" || ext == ".TR2") {
+            if (ext == ".PHD" || ext == ".TR2" || ext == ".TR4" || ext == ".TRC") {
                 if (TestSingleLevel(entry.path(), verbose)) ++passed; else ++failed;
             }
         }
