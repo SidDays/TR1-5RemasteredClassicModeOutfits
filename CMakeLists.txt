@@ -11,7 +11,6 @@ endif()
 
 add_library(cmo_tr STATIC
     src/tr/level.cpp
-    src/tr/outfit_splicer.cpp
     src/tr/outfit_catalog.cpp
 )
 
@@ -34,8 +33,6 @@ add_library(hid SHARED
     src/core/version.cpp
     src/hooks/iat_hook.cpp
     src/hooks/file_hooks.cpp
-    src/runtime/live_swap.cpp
-    src/runtime/hybrid_trm.cpp
     src/runtime/classic_dynamic.cpp
 )
 

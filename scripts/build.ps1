@@ -55,11 +55,9 @@ if ($Deploy) {
         throw "Set `$env:TR123_GAME_DIR (or define it in gitignored .env.local.ps1) to use -Deploy."
     }
     Copy-Item $dllPath (Join-Path $env:TR123_GAME_DIR "hid.dll") -Force
-    foreach ($cfgFile in @("ClassicModeOutfits.ini", "versions.ini")) {
-        $dst = Join-Path $env:TR123_GAME_DIR $cfgFile
-        if (-not (Test-Path $dst)) {
-            Copy-Item (Join-Path $repoRoot "config\$cfgFile") $dst
-        }
+    $cfgDst = Join-Path $env:TR123_GAME_DIR "ClassicModeOutfits.ini"
+    if (-not (Test-Path $cfgDst)) {
+        Copy-Item (Join-Path $repoRoot "config\ClassicModeOutfits.ini") $cfgDst
     }
     Write-Host "Deployed to game directory." -ForegroundColor Cyan
 }

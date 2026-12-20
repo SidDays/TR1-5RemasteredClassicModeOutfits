@@ -1,8 +1,6 @@
 #include "core/config.h"
 
 #include <Windows.h>
-#include <algorithm>
-#include <cctype>
 
 namespace cmo {
 
@@ -36,23 +34,13 @@ Config LoadConfig(const std::wstring& gameDir) {
     cfg.enabled = GetPrivateProfileIntW(L"General", L"Enabled", 1, iniPath.c_str()) != 0;
     cfg.enableLogging = GetPrivateProfileIntW(L"General", L"EnableLogging", 1, iniPath.c_str()) != 0;
     cfg.logLevel = static_cast<int>(GetPrivateProfileIntW(L"General", L"LogLevel", 1, iniPath.c_str()));
-    cfg.mode = WideToUtf8(ReadIniString(iniPath, L"General", L"Mode", L"hybrid_trm"));
-    std::transform(cfg.mode.begin(), cfg.mode.end(), cfg.mode.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    cfg.lightingMode = WideToUtf8(ReadIniString(iniPath, L"General", L"LightingMode", L"classic"));
-    std::transform(cfg.lightingMode.begin(), cfg.lightingMode.end(), cfg.lightingMode.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     cfg.enableOutfitMenuInClassic =
         GetPrivateProfileIntW(L"General", L"EnableOutfitMenuInClassic", 1, iniPath.c_str()) != 0;
 
     cfg.autoExtractFromGameFiles =
         GetPrivateProfileIntW(L"Outfits", L"AutoExtractFromGameFiles", 1, iniPath.c_str()) != 0;
     cfg.customAssetsDir = ReadIniString(iniPath, L"Outfits", L"CustomAssetsDir", L"ClassicOutfits");
-    cfg.fallbackMode = WideToUtf8(ReadIniString(iniPath, L"Outfits", L"FallbackMode", L"default"));
     cfg.forceOutfit = WideToUtf8(ReadIniString(iniPath, L"Outfits", L"ForceOutfit", L""));
-
-    std::transform(cfg.fallbackMode.begin(), cfg.fallbackMode.end(), cfg.fallbackMode.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
     return cfg;
 }

@@ -1,5 +1,4 @@
 #include "tr/level.h"
-#include "tr/outfit_splicer.h"
 
 #include <cstdio>
 #include <filesystem>
@@ -48,7 +47,10 @@ bool TestSingleLevel(const fs::path& p, bool verbose) {
         return false;
     }
 
-    const auto* lara = cmo::tr::FindMoveable(lvl, 0);
+    const auto* lara = cmo::tr::FindMoveable(lvl, (lvl.version == cmo::tr::GameVersion::TR3) ? 315u : 0u);
+    if (lara == nullptr) {
+        lara = cmo::tr::FindMoveable(lvl, 0u);
+    }
     std::uint32_t validMeshes = 0;
     if (lara != nullptr) {
         for (std::uint16_t i = 0; i < lara->numMeshes; ++i) {
@@ -78,52 +80,9 @@ bool TestSingleLevel(const fs::path& p, bool verbose) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc >= 4 && std::string(argv[1]) == "splice-test") {
-        std::vector<std::uint8_t> donorRaw, targetRaw;
-        if (!ReadFileBytes(argv[2], donorRaw) || !ReadFileBytes(argv[3], targetRaw)) {
-            std::cerr << "[FAIL] Cannot read donor or target file.\n";
-            return 1;
-        }
-        cmo::tr::LevelFile donor, target;
-        std::string err;
-        if (!cmo::tr::ParseLevel(donorRaw, donor, err)) {
-            std::cerr << "[FAIL] Donor parse: " << err << "\n";
-            return 1;
-        }
-        if (!cmo::tr::ParseLevel(targetRaw, target, err)) {
-            std::cerr << "[FAIL] Target parse: " << err << "\n";
-            return 1;
-        }
-        cmo::tr::SpliceStats stats;
-        if (!cmo::tr::SpliceOutfitFromLevel(donor, target, stats, err)) {
-            std::cerr << "[FAIL] Splice: " << err << "\n";
-            return 1;
-        }
-        std::vector<std::uint8_t> patchedBytes;
-        if (!cmo::tr::SerializeLevel(target, patchedBytes, err)) {
-            std::cerr << "[FAIL] Serialize: " << err << "\n";
-            return 1;
-        }
-        cmo::tr::LevelFile reParsed;
-        if (!cmo::tr::ParseLevel(patchedBytes, reParsed, err)) {
-            std::cerr << "[FAIL] Re-parse patched buffer: " << err << "\n";
-            return 1;
-        }
-        std::printf("[OK] Spliced %s -> %s (%s): moveables=%u meshes=%u +textiles=%u (total=%u) +objTex=%u (total=%zu) size=%zu->%zu\n",
-                    fs::path(argv[2]).filename().string().c_str(),
-                    fs::path(argv[3]).filename().string().c_str(),
-                    cmo::tr::GameVersionName(reParsed.version),
-                    stats.moveablesReplaced, stats.meshesCopied,
-                    stats.textilesAdded, reParsed.numTextiles,
-                    stats.objectTexturesAdded, reParsed.objectTextures.size(),
-                    targetRaw.size(), patchedBytes.size());
-        return 0;
-    }
-
     if (argc < 3 || std::string(argv[1]) != "verify") {
         std::cout << "Usage:\n"
-                  << "  cmo_tool verify <file-or-directory> [--verbose]\n"
-                  << "  cmo_tool splice-test <donor-level> <target-level>\n";
+                  << "  cmo_tool verify <file-or-directory> [--verbose]\n";
         return 1;
     }
 
