@@ -1513,58 +1513,75 @@ void AttachClassicDynamicToGameDll(HMODULE gameDll, const char* dllLabel, const 
         }
 
         // 1b. Pause/Extras menu Outfit row selective un-grey:
-        // AOB: F6 [80..87] 54 08 00 00 01 74 14 81 22 FF BF FF FF 8B 05 <disp32>
-        for (std::size_t i = 0; i + 24 <= textSize; ++i) {
+        // Steam AOB (6-byte `and [reg], ~0x4000`):
+        //   F6 [80..87] 54 08 00 00 01 74 14 81 [20..27] FF BF FF FF 8B 05 <disp32> 89 [80..87] 48 03 00 00
+        // Epic AOB (7-byte REX.B `and [r8..r15], ~0x4000`):
+        //   F6 [80..87] 54 08 00 00 01 74 15 41 81 [20..27] FF BF FF FF 8B 05 <disp32> 89 [80..87] 48 03 00 00
+        for (std::size_t i = 0; i + 28 <= textSize; ++i) {
             std::uint8_t* p = textStart + i;
-            if (p[0] == 0xF6 && (p[1] >= 0x80 && p[1] <= 0x87) &&
-                p[2] == 0x54 && p[3] == 0x08 && p[4] == 0x00 && p[5] == 0x00 && p[6] == 0x01 &&
-                p[7] == 0x74 && p[8] == 0x14 &&
-                p[9] == 0x81 && p[10] == 0x22 &&
-                p[11] == 0xFF && p[12] == 0xBF && p[13] == 0xFF && p[14] == 0xFF &&
-                p[15] == 0x8B && p[16] == 0x05) {
-                std::int32_t dSel = 0;
-                std::memcpy(&dSel, p + 17, 4);
-                const auto selOutfitPtr = reinterpret_cast<std::uintptr_t>(p + 21) + static_cast<std::intptr_t>(dSel);
+            if (p[0] != 0xF6 || p[1] < 0x80 || p[1] > 0x87 ||
+                p[2] != 0x54 || p[3] != 0x08 || p[4] != 0x00 || p[5] != 0x00 || p[6] != 0x01 ||
+                p[7] != 0x74) {
+                continue;
+            }
+            std::size_t movOff = 0;
+            if (p[8] == 0x14 && p[9] == 0x81 && (p[10] >= 0x20 && p[10] <= 0x27) &&
+                p[11] == 0xFF && p[12] == 0xBF && p[13] == 0xFF && p[14] == 0xFF) {
+                movOff = 15;
+            } else if (p[8] == 0x15 && p[9] == 0x41 && p[10] == 0x81 && (p[11] >= 0x20 && p[11] <= 0x27) &&
+                       p[12] == 0xFF && p[13] == 0xBF && p[14] == 0xFF && p[15] == 0xFF) {
+                movOff = 16;
+            } else {
+                continue;
+            }
+            if (p[movOff] != 0x8B || p[movOff + 1] != 0x05 ||
+                p[movOff + 6] != 0x89 || p[movOff + 7] < 0x80 || p[movOff + 7] > 0x87 ||
+                p[movOff + 8] != 0x48 || p[movOff + 9] != 0x03 || p[movOff + 10] != 0x00 || p[movOff + 11] != 0x00) {
+                continue;
+            }
 
-                // 43-byte stub:
-                //   test byte ptr [rcx+854h], 1 ; jne ret_white (+0x1E)
-                //   mov rax, selOutfitPtr ; mov eax, [rax] ; mov [rcx+348h], eax
-                //   cmp eax, 1 ; jl ret_grey (+8) ; cmp eax, 14 ; jg ret_grey (+3)
-                //   or al, 1 (ZF=0 -> WHITE) ; ret
-                // ret_grey:
-                //   cmp eax, eax (ZF=1 -> GREY) ; ret
-                std::uint8_t menuStub[43] = {
-                    p[0], p[1], 0x54, 0x08, 0x00, 0x00, 0x01,
-                    0x75, 0x1E,
-                    0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0x8B, 0x00,
-                    0x89, 0x81, 0x48, 0x03, 0x00, 0x00,
-                    0x83, 0xF8, 0x01,
-                    0x7C, 0x08,
-                    0x83, 0xF8, 0x0E,
-                    0x7F, 0x03,
-                    0x0C, 0x01,
-                    0xC3,
-                    0x39, 0xC0,
-                    0xC3
-                };
-                std::memcpy(menuStub + 11, &selOutfitPtr, sizeof(selOutfitPtr));
-                if (std::uint8_t* relay = AllocCodeStubNear(reinterpret_cast<std::uintptr_t>(p), menuStub, sizeof(menuStub))) {
-                    const std::intptr_t disp =
-                        reinterpret_cast<std::intptr_t>(relay) - reinterpret_cast<std::intptr_t>(p + 5);
-                    if (disp >= INT32_MIN && disp <= INT32_MAX) {
-                        std::uint8_t patch[7] = {0xE8, 0, 0, 0, 0, 0x90, 0x90};
-                        const auto r32 = static_cast<std::int32_t>(disp);
-                        std::memcpy(patch + 1, &r32, 4);
-                        if (PatchBytes(p, patch, sizeof(patch))) {
-                            CMO_LOG_INFO("[Dynamic] Selectively un-greyed Pause Menu Outfit row in %s at +0x%llX",
-                                         dllLabel,
-                                         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(p) - dllBase));
-                        }
+            std::int32_t dSel = 0;
+            std::memcpy(&dSel, p + movOff + 2, 4);
+            const auto selOutfitPtr = reinterpret_cast<std::uintptr_t>(p + movOff + 6) + static_cast<std::intptr_t>(dSel);
+
+            // 43-byte stub:
+            //   test byte ptr [reg+854h], 1 ; jne ret_white (+0x1E)
+            //   mov rax, selOutfitPtr ; mov eax, [rax] ; mov [reg+348h], eax
+            //   cmp eax, 1 ; jl ret_grey (+8) ; cmp eax, 14 ; jg ret_grey (+3)
+            //   or al, 1 (ZF=0 -> WHITE) ; ret
+            // ret_grey:
+            //   cmp eax, eax (ZF=1 -> GREY) ; ret
+            std::uint8_t menuStub[43] = {
+                p[0], p[1], 0x54, 0x08, 0x00, 0x00, 0x01,
+                0x75, 0x1E,
+                0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
+                0x8B, 0x00,
+                0x89, p[movOff + 7], 0x48, 0x03, 0x00, 0x00,
+                0x83, 0xF8, 0x01,
+                0x7C, 0x08,
+                0x83, 0xF8, 0x0E,
+                0x7F, 0x03,
+                0x0C, 0x01,
+                0xC3,
+                0x39, 0xC0,
+                0xC3
+            };
+            std::memcpy(menuStub + 11, &selOutfitPtr, sizeof(selOutfitPtr));
+            if (std::uint8_t* relay = AllocCodeStubNear(reinterpret_cast<std::uintptr_t>(p), menuStub, sizeof(menuStub))) {
+                const std::intptr_t disp =
+                    reinterpret_cast<std::intptr_t>(relay) - reinterpret_cast<std::intptr_t>(p + 5);
+                if (disp >= INT32_MIN && disp <= INT32_MAX) {
+                    std::uint8_t patch[7] = {0xE8, 0, 0, 0, 0, 0x90, 0x90};
+                    const auto r32 = static_cast<std::int32_t>(disp);
+                    std::memcpy(patch + 1, &r32, 4);
+                    if (PatchBytes(p, patch, sizeof(patch))) {
+                        CMO_LOG_INFO("[Dynamic] Selectively un-greyed Pause Menu Outfit row in %s at +0x%llX",
+                                     dllLabel,
+                                     static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(p) - dllBase));
                     }
                 }
-                break;
             }
+            break;
         }
 
         // 1c. Photo Mode Outfit row selective un-grey:

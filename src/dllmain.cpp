@@ -41,18 +41,13 @@ DWORD WINAPI ModInitThread(LPVOID) {
         cfg.logLevel < 0 ? 0 : (cfg.logLevel > 2 ? 2 : cfg.logLevel));
     cmo::log::Init(gameDir + L"\\ClassicModeOutfits.log", cfg.enableLogging, maxLevel);
 
-    CMO_LOG_INFO("ClassicModeOutfits v2.0.0 initializing (outfitMenuInClassic=%d)",
+    CMO_LOG_INFO("ClassicModeOutfits v2.0.1 initializing (outfitMenuInClassic=%d)",
                  cfg.enableOutfitMenuInClassic ? 1 : 0);
 
     if (!cfg.enabled) {
         CMO_LOG_INFO("Mod disabled via ClassicModeOutfits.ini; running in pure pass-through proxy mode.");
         return 0;
     }
-
-    const cmo::BinaryFingerprint fp = cmo::GetHostBinaryFingerprint();
-    CMO_LOG_INFO("Host executable: %s | TimeDateStamp=0x%08X | SizeOfImage=0x%08X",
-                 fp.exeName.c_str(), fp.timeDateStamp, fp.sizeOfImage);
-    CMO_LOG_INFO("Host SHA-256: %s", fp.sha256.empty() ? "<unavailable>" : fp.sha256.c_str());
 
     if (!cfg.forceOutfit.empty()) {
         CMO_LOG_INFO("Manual ForceOutfit configured: %s", cfg.forceOutfit.c_str());
@@ -82,9 +77,15 @@ DWORD WINAPI ModInitThread(LPVOID) {
         cmo::runtime::NotifyClassicDynamicOutfitTrm(outfitTrm);
     });
 
+    // Install hooks & loader notification BEFORE hashing host exe so we never lose a startup race.
     if (!cmo::hooks::InstallFileHooks(gameDir)) {
         CMO_LOG_ERROR("Failed to install Win32 hooks.");
     }
+
+    const cmo::BinaryFingerprint fp = cmo::GetHostBinaryFingerprint();
+    CMO_LOG_INFO("Host executable: %s | TimeDateStamp=0x%08X | SizeOfImage=0x%08X",
+                 fp.exeName.c_str(), fp.timeDateStamp, fp.sizeOfImage);
+    CMO_LOG_INFO("Host SHA-256: %s", fp.sha256.empty() ? "<unavailable>" : fp.sha256.c_str());
 
     CMO_LOG_INFO("ClassicModeOutfits initialization complete.");
     return 0;
@@ -92,7 +93,7 @@ DWORD WINAPI ModInitThread(LPVOID) {
 
 } // namespace
 
-BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID /*lpvReserved*/) {
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         g_selfModule = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
@@ -106,6 +107,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID /*lpvReserved*/)
             CloseHandle(thread);
         }
     } else if (fdwReason == DLL_PROCESS_DETACH) {
+        cmo::hooks::ShutdownFileHooks(lpvReserved != nullptr);
         cmo::log::Shutdown();
         cmo::proxy::ShutdownHidProxy();
     }

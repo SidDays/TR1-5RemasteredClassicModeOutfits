@@ -6,9 +6,13 @@
 
 namespace cmo::hooks {
 
-// Installs lightweight Win32 LoadLibrary and CreateFileW IAT hooks on tomb123.exe and tomb1/2/3.dll
-// to detect game DLL loads, level reloads, and OUTFIT_*.TRM opens without modifying any files on disk.
+// Installs lightweight Win32 LoadLibrary/CreateFileW IAT hooks on the host exe and tomb1..5.dll,
+// plus ntdll LdrRegisterDllNotification + a lightweight fallback watcher so game DLL loads are
+// always detected even when overlays (e.g. Epic Online Services) rewrite the host IAT.
 bool InstallFileHooks(const std::wstring& gameDir);
+
+// Signals the background watcher thread to stop and unregisters loader notifications when safe.
+void ShutdownFileHooks(bool processTerminating);
 
 // Invoked whenever a classic .PHD or .TR2 level file is opened (zero extra disk I/O).
 using LevelOpenedCallback = std::function<void(const std::string& relativePath)>;
